@@ -1,8 +1,9 @@
 // Blockly-side API for the cmb app. Bundled into one ES module (public/cmb.js).
 import * as Blockly from 'blockly';
 import { runComponent, transpileAndRun } from './run.js';
+import { hue, setTypeInfo, typeInfo } from './blocks.js';
+import { defaultText } from './values.js';
 
-const WIT_TYPES = ['s32', 's64', 'u32', 'u64', 'f32', 'f64', 'bool'];
 const COLOUR = 290;
 
 // ---- state shared with Rust -------------------------------------------------------------
@@ -13,11 +14,6 @@ let signatures = new Map();
 let currentExport = { key: '', params: [], result: null };
 
 const sigKey = (iface, func) => `${iface ?? ''}|${func}`;
-function hue(name) {
-  let h = 0;
-  for (const c of name || 'world') h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return h % 360;
-}
 
 // ---- block definitions ------------------------------------------------------------------
 Blockly.Blocks['cm_function'] = {
@@ -102,16 +98,57 @@ Blockly.Blocks['cm_call'] = {
 
 // ---- typed variables flyout (category callback CMB_TYPED_VARIABLES) -------------------------
 const CATEGORY_KEY = 'CMB_TYPED_VARIABLES';
+const COMMON_TYPES = ['s32', 'u32', 'string', 'bool', 'f64'];
+
+/** Modal type picker: a select of the suggested types plus a free-form text field. Resolves a type key or null. */
+export function pickType(title, initial) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.id = 'cmb-type-dialog';
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:10000;display:flex;align-items:center;justify-content:center';
+    const box = document.createElement('div');
+    box.style.cssText = 'background:#fff;padding:16px;border-radius:6px;min-width:320px;display:flex;flex-direction:column;gap:8px;font:14px system-ui';
+    const h = document.createElement('div');
+    h.textContent = title;
+    h.style.fontWeight = 'bold';
+    const select = document.createElement('select');
+    select.id = 'cmb-type-select';
+    const keys = [...new Set([...(initial ? [initial] : []), ...COMMON_TYPES, ...typeInfo.variableTypes])];
+    for (const k of keys) select.add(new Option(k, k));
+    const text = document.createElement('input');
+    text.id = 'cmb-type-text';
+    text.type = 'text';
+    text.placeholder = 'or type any WIT type, e.g. list<u8>';
+    text.value = initial || keys[0] || 's32';
+    select.value = text.value;
+    select.addEventListener('change', () => { text.value = select.value; });
+    const row = document.createElement('div');
+    const done = (v) => { overlay.remove(); resolve(v); };
+    const ok = document.createElement('button');
+    ok.id = 'cmb-type-ok';
+    ok.textContent = 'OK';
+    ok.addEventListener('click', () => done(text.value.trim() || null));
+    const cancel = document.createElement('button');
+    cancel.id = 'cmb-type-cancel';
+    cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', () => done(null));
+    text.addEventListener('keydown', (e) => { if (e.key === 'Enter') ok.click(); if (e.key === 'Escape') cancel.click(); });
+    row.append(ok, cancel);
+    box.append(h, select, text, row);
+    overlay.append(box);
+    document.body.append(overlay);
+    text.focus();
+  });
+}
+
 function variablesFlyout(w) {
   const out = [];
-  for (const t of WIT_TYPES) {
-    const key = 'CMB_CREATE_' + t;
-    out.push({ kind: 'button', text: `Create ${t} variable...`, callbackkey: key });
-    w.registerButtonCallback(key, () => {
-      Blockly.Variables.createVariableButtonHandler(w, undefined, t);
-    });
-  }
-  const vars = w.getAllVariables();
+  w.registerButtonCallback('CMB_CREATE_VAR', async () => {
+    const t = await pickType('Variable type');
+    if (t) Blockly.Variables.createVariableButtonHandler(w, undefined, t);
+  });
+  out.push({ kind: 'button', text: 'Create variable...', callbackkey: 'CMB_CREATE_VAR' });
+  const vars = w.getVariableMap().getAllVariables();
   vars.sort((a, b) => a.getName().localeCompare(b.getName()));
   if (vars.length) {
     const v0 = vars[0];
@@ -155,10 +192,20 @@ export function setToolbox(toolboxJson) {
   ws.updateToolbox(toolboxJson ? JSON.parse(toolboxJson) : EMPTY_TOOLBOX);
 }
 
-/** Register import signatures (JSON array of FuncInfo) used to shape cm_call blocks. */
-export function setSignatures(importsJson) {
+/**
+ * Register the analysis data blocks are shaped from: Analysis as JSON (uses `imports`, `types`,
+ * `variable_types`; missing keys are tolerated).
+ */
+export function setAnalysis(analysisJson) {
+  const a = JSON.parse(analysisJson);
   signatures = new Map();
-  for (const f of JSON.parse(importsJson)) signatures.set(sigKey(f.iface, f.func), f);
+  for (const f of a.imports ?? []) signatures.set(sigKey(f.iface, f.func), f);
+  setTypeInfo(a.types, a.variable_types);
+}
+
+/** Default value of a type key as pretty JSON text (jco value conventions): run panel placeholder. */
+export function defaultJson(typeKey) {
+  try { return defaultText(typeKey, typeInfo.types); } catch { return ''; }
 }
 
 /** Tell the cm_param dropdown which export is shown: JSON { key, params, result }. */
@@ -218,9 +265,12 @@ export function clearErrors() {
   errorBlock = null;
 }
 
-/** Run one export; returns JSON string { result: string|null, log: string[] }. */
+/**
+ * Run one export; returns JSON string { result: string|null, err: string|null, log: string[] } (result/err are
+ * pretty JSON text). `importsJson` = FuncInfo[] to stub (imports not bound to a wasm source).
+ */
 export async function runExport(bytes, targetJson, argsJson, importsJson) {
-  const out = await runComponent(new Uint8Array(bytes), JSON.parse(targetJson), JSON.parse(argsJson), JSON.parse(importsJson));
+  const out = await runComponent(new Uint8Array(bytes), JSON.parse(targetJson), JSON.parse(argsJson), JSON.parse(importsJson), typeInfo.types);
   return JSON.stringify(out);
 }
 
@@ -247,3 +297,6 @@ export function pickFile(accept) {
 }
 
 export { transpileAndRun };
+
+// Debug/test hook (used by the headless smoke test).
+if (typeof window !== 'undefined') window.__cmb = { Blockly, workspace: () => ws };

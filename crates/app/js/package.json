@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "scripts": {
     "build": "vite build",
-    "test": "node test/run.test.mjs"
+    "test": "node test/run.test.mjs && node test/values.test.mjs"
   },
   "dependencies": {
     "@bytecodealliance/jco": "^1.43.0",
@@ -14,5 +14,6 @@
   },
   "devDependencies": {
     "vite": "^8.4.1"
-  }
+  },
+  "license": "MIT OR Apache-2.0"
 }

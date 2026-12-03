@@ -3,6 +3,7 @@ mod js;
 mod project;
 
 use brickwit_core::{Analysis, FuncInfo, Project, Source, SourceKind};
+use compile::Bindings;
 use leptos::{mount::mount_to_body, prelude::*, task::spawn_local};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -30,6 +31,10 @@ struct Ctx {
     workspaces: StoredValue<BTreeMap<String, Value>>,
     shown: StoredValue<Option<String>>,
     analysis: RwSignal<Option<Analysis>>,
+    /// The analysis as JSON (carries optional M3 keys such as `bindable`).
+    analysis_json: RwSignal<Value>,
+    /// Import interface id -> bound wasm source name.
+    bindings: RwSignal<Bindings>,
     analysis_error: RwSignal<Option<String>>,
     tab: RwSignal<Option<String>>,
     editing: RwSignal<Option<Editing>>,
@@ -50,6 +55,8 @@ impl Ctx {
             workspaces: StoredValue::new(BTreeMap::new()),
             shown: StoredValue::new(None),
             analysis: RwSignal::new(None),
+            analysis_json: RwSignal::new(Value::Null),
+            bindings: RwSignal::new(Bindings::new()),
             analysis_error: RwSignal::new(None),
             tab: RwSignal::new(None),
             editing: RwSignal::new(None),
@@ -69,11 +76,13 @@ impl Ctx {
             sources: self.sources.get_untracked(),
             world: self.world.get_untracked(),
             workspaces: self.workspaces.get_value(),
+            bindings: self.bindings.get_untracked(),
         }
     }
 
     /// Replace the whole project (open / initial), then re-analyze.
-    fn load_project(&self, p: Project) {
+    fn load_project(&self, p: Project, bindings: Bindings) {
+        self.bindings.set(bindings);
         self.shown.set_value(None); // the JS workspace must not overwrite the new store
         self.sources.set(p.sources);
         self.world.set(p.world);
@@ -94,9 +103,8 @@ impl Ctx {
     }
 
     fn autosave(&self) {
-        if let Ok(s) = serde_json::to_string(&self.snapshot()) {
-            compile::storage_save(&s);
-        }
+        let v = compile::project_json(&self.snapshot(), &self.bindings.get_untracked());
+        compile::storage_save(&v.to_string());
     }
 
     /// Re-run analysis after a source/world change; rebuild toolbox, signatures, workspaces.
@@ -110,9 +118,17 @@ impl Ctx {
                 {
                     self.world.set(w.clone());
                 }
-                js::set_signatures(
-                    &serde_json::to_string(&a.imports).unwrap_or_else(|_| "[]".into()),
-                );
+                let aj = compile::analysis_json(&a);
+                js::set_analysis(&aj.to_string());
+                // Drop bindings whose source or interface is gone.
+                let srcs = self.sources.get_untracked();
+                self.bindings.update(|b| {
+                    b.retain(|iface, src| {
+                        srcs.iter().any(|s| &s.name == src)
+                            && a.imports.iter().any(|f| f.iface.as_deref() == Some(iface.as_str()))
+                    })
+                });
+                self.analysis_json.set(aj);
                 js::set_toolbox(&a.toolbox.to_string());
                 self.workspaces.update_value(|m| {
                     for e in a.exports.iter().filter(|e| e.supported) {
@@ -180,13 +196,7 @@ impl Ctx {
             .map(|e| {
                 e.params
                     .iter()
-                    .map(|p| {
-                        if p.ty == "bool" {
-                            "false".to_string()
-                        } else {
-                            "0".to_string()
-                        }
-                    })
+                    .map(|p| default_arg(&p.ty))
                     .collect()
             })
             .unwrap_or_default();
@@ -206,7 +216,7 @@ impl Ctx {
             ctx.error.set(Some("no export selected".into()));
             return;
         };
-        let bytes = match compile::compile_project(&ctx.snapshot()) {
+        let bytes = match compile::build(&ctx.snapshot(), &ctx.bindings.get_untracked()) {
             Ok(b) => b,
             Err(e) => {
                 if let Some(id) = &e.block_id {
@@ -228,11 +238,19 @@ impl Ctx {
             }
         };
         ctx.wasm.set(Some(bytes.clone()));
+        // Stub only the imports that are not bound to a wasm source (bound ones are satisfied by composition).
+        let bound = ctx.bindings.get_untracked();
         let imports = ctx
             .analysis
             .with_untracked(|a| {
-                a.as_ref()
-                    .map(|a| serde_json::to_string(&a.imports).unwrap_or_default())
+                a.as_ref().map(|a| {
+                    let open: Vec<&FuncInfo> = a
+                        .imports
+                        .iter()
+                        .filter(|f| !f.iface.as_ref().is_some_and(|i| bound.contains_key(i)))
+                        .collect();
+                    serde_json::to_string(&open).unwrap_or_default()
+                })
             })
             .unwrap_or_else(|| "[]".into());
         let target = serde_json::to_string(&info).unwrap_or_default();
@@ -246,9 +264,11 @@ impl Ctx {
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or(Value::Null);
                     let r = parsed["result"].as_str().map(str::to_string);
-                    ctx.result.set(Some(match r {
-                        Some(r) => format!("{} = {r}", info.key),
-                        None => format!("{} returned (no value)", info.key),
+                    let err = parsed["err"].as_str().map(str::to_string);
+                    ctx.result.set(Some(match (r, err) {
+                        (_, Some(e)) => format!("{} returned err: {e}", info.key),
+                        (Some(r), _) => format!("{} = {r}", info.key),
+                        (None, None) => format!("{} returned (no value)", info.key),
                     }));
                     let log = parsed["log"]
                         .as_array()
@@ -305,11 +325,11 @@ fn App() -> impl IntoView {
         });
         js::init_workspace(&div, on_change.as_ref().unchecked_ref());
         on_change.forget();
-        let initial = compile::storage_load()
-            .and_then(|s| serde_json::from_str::<Project>(&s).ok())
-            .filter(|p| !p.sources.is_empty())
-            .unwrap_or_else(project::demo);
-        ctx.load_project(initial);
+        let (initial, bindings) = compile::storage_load()
+            .and_then(|s| compile::project_from_json(&s).ok())
+            .filter(|(p, _)| !p.sources.is_empty())
+            .unwrap_or_else(|| (project::demo(), project::demo_bindings()));
+        ctx.load_project(initial, bindings);
     });
 
     let upload_source = move |_| {
@@ -343,7 +363,8 @@ fn App() -> impl IntoView {
     };
     let save_project = move |_| {
         ctx.sync_current();
-        if let Ok(s) = serde_json::to_string_pretty(&ctx.snapshot()) {
+        let v = compile::project_json(&ctx.snapshot(), &ctx.bindings.get_untracked());
+        if let Ok(s) = serde_json::to_string_pretty(&v) {
             compile::download("project.json", "application/json", s.as_bytes());
         }
     };
@@ -357,8 +378,8 @@ fn App() -> impl IntoView {
                 .ok()
                 .and_then(|v| v.as_string())
                 .unwrap_or_default();
-            match serde_json::from_str::<Project>(&text) {
-                Ok(p) => ctx.load_project(p),
+            match compile::project_from_json(&text) {
+                Ok((p, b)) => ctx.load_project(p, b),
                 Err(e) => ctx.error.set(Some(format!("cannot open project: {e}"))),
             }
         });
@@ -495,28 +516,83 @@ fn App() -> impl IntoView {
                 .into_iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let is_bool = p.ty == "bool";
+                    let kind = arg_kind(&p.ty);
+                    let value = move || ctx.run_args.with(|v| v.get(i).cloned().unwrap_or_default());
+                    let set = move |s: String| ctx.run_args.update(|v| if i < v.len() { v[i] = s });
+                    let input = match kind {
+                        ArgKind::Bool => view! {
+                            <select class="arg" on:change=move |ev| set(event_target_value(&ev))>
+                                <option value="false">"false"</option>
+                                <option value="true">"true"</option>
+                            </select>
+                        }.into_any(),
+                        ArgKind::Text => view! {
+                            <input class="arg" type="text" prop:value=value on:input=move |ev| set(event_target_value(&ev)) />
+                        }.into_any(),
+                        ArgKind::Json => {
+                            let placeholder = js::default_json(&p.ty);
+                            view! {
+                                <textarea class="arg json" rows="4" placeholder=placeholder prop:value=value
+                                    on:input=move |ev| set(event_target_value(&ev))></textarea>
+                            }.into_any()
+                        }
+                    };
                     view! {
-                        <div class="param">
+                        <div class="param" class:stacked=(kind == ArgKind::Json)>
                             <label>{p.name.clone()} <span class="ty">{format!(": {}", p.ty)}</span></label>
-                            {if is_bool {
-                                view! {
-                                    <select class="arg" on:change=move |ev| ctx.run_args.update(|v| v[i] = event_target_value(&ev))>
-                                        <option value="false">"false"</option>
-                                        <option value="true">"true"</option>
-                                    </select>
-                                }.into_any()
-                            } else {
-                                view! {
-                                    <input class="arg" type="text" prop:value=move || ctx.run_args.with(|v| v.get(i).cloned().unwrap_or_default())
-                                        on:input=move |ev| ctx.run_args.update(|v| if i < v.len() { v[i] = event_target_value(&ev) }) />
-                                }.into_any()
-                            }}
+                            {input}
                         </div>
                     }
                 })
                 .collect_view()
         })
+    };
+
+    let bindings_view = move || {
+        let aj = ctx.analysis_json.get();
+        let bound = ctx.bindings.get();
+        let mut ifaces: Vec<String> = ctx
+            .analysis
+            .get()
+            .map(|a| a.imports.into_iter().filter_map(|f| f.iface).collect())
+            .unwrap_or_default();
+        ifaces.sort();
+        ifaces.dedup();
+        ifaces
+            .into_iter()
+            .filter(|i| !i.starts_with("wasi:"))
+            .map(|iface| {
+                let mut options: Vec<String> = aj["bindable"][&iface]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                let cur = bound.get(&iface).cloned();
+                if let Some(c) = &cur
+                    && !options.contains(c)
+                {
+                    options.push(c.clone());
+                }
+                let iface2 = iface.clone();
+                view! {
+                    <div class="binding">
+                        <label>{iface.clone()}</label>
+                        <select class="bind" data-iface=iface.clone() on:change=move |ev| {
+                            let v = event_target_value(&ev);
+                            ctx.bindings.update(|b| {
+                                if v.is_empty() { b.remove(&iface2); } else { b.insert(iface2.clone(), v); }
+                            });
+                            ctx.autosave();
+                        }>
+                            <option value="" selected=cur.is_none()>"stub"</option>
+                            {options.into_iter().map(|o| {
+                                let sel = cur.as_deref() == Some(o.as_str());
+                                view! { <option value=o.clone() selected=sel>{o.clone()}</option> }
+                            }).collect_view()}
+                        </select>
+                    </div>
+                }
+            })
+            .collect_view()
     };
 
     let export_options = move || {
@@ -560,6 +636,8 @@ fn App() -> impl IntoView {
                     <div id="blockly"></div>
                 </section>
                 <aside class="right">
+                    <h2>"Import bindings"</h2>
+                    <div id="bindings">{bindings_view}</div>
                     <h2>"Run"</h2>
                     <select id="run-export" on:change=move |ev| ctx.set_run_key(event_target_value(&ev))>{export_options}</select>
                     <div id="run-params">{run_inputs}</div>
@@ -576,5 +654,32 @@ fn App() -> impl IntoView {
                 </aside>
             </main>
         </div>
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ArgKind {
+    Bool,
+    /// Entered as plain text (numbers, strings, chars).
+    Text,
+    /// Entered as JSON in jco value conventions.
+    Json,
+}
+
+fn arg_kind(ty: &str) -> ArgKind {
+    match ty {
+        "bool" => ArgKind::Bool,
+        "s8" | "s16" | "s32" | "s64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64" | "char"
+        | "string" => ArgKind::Text,
+        _ => ArgKind::Json,
+    }
+}
+
+/// Initial text of a run-panel input (JSON inputs start empty and show the default as placeholder).
+fn default_arg(ty: &str) -> String {
+    match arg_kind(ty) {
+        ArgKind::Bool => "false".into(),
+        ArgKind::Text if ty != "string" && ty != "char" => "0".into(),
+        _ => String::new(),
     }
 }

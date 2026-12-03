@@ -1,0 +1,51 @@
+package cm:conv;
+
+world conv {
+  record point { x: s32, y-val: s32 }
+  variant shape { a(u32), b }
+  enum color { red, dark-green }
+  flags perms { read, can-write }
+
+  import src-p: func() -> point;
+  import src-s: func() -> string;
+  import src-r: func(x: u32) -> result<u32, u32>;
+  import src-o: func() -> option<u32>;
+  import src-oo: func() -> option<option<u32>>;
+  import src-v: func() -> shape;
+  import src-c: func() -> color;
+  import src-f: func() -> perms;
+  import src-l: func() -> list<u8>;
+  import src-lp: func() -> list<point>;
+  import src-t: func() -> tuple<u32, string>;
+  import src-ch: func() -> char;
+  import src-u: func(x: u32) -> result;
+
+  export get-p: func() -> point;
+  export get-s: func() -> string;
+  export get-r: func(x: u32) -> result<u32, u32>;
+  export get-o: func() -> option<u32>;
+  export get-oo: func() -> option<option<u32>>;
+  export get-v: func() -> shape;
+  export get-c: func() -> color;
+  export get-f: func() -> perms;
+  export get-l: func() -> list<u8>;
+  export get-lp: func() -> list<point>;
+  export get-t: func() -> tuple<u32, string>;
+  export get-ch: func() -> char;
+  export get-u: func(x: u32) -> result;
+
+  export echo-p: func(p: point) -> point;
+  export echo-s: func(s: string) -> string;
+  export echo-r: func(r: result<u32, u32>) -> result<u32, u32>;
+  export echo-o: func(o: option<u32>) -> option<u32>;
+  export echo-oo: func(o: option<option<u32>>) -> option<option<u32>>;
+  export echo-v: func(v: shape) -> shape;
+  export echo-c: func(c: color) -> color;
+  export echo-f: func(f: perms) -> perms;
+  export echo-l: func(l: list<u8>) -> list<u8>;
+  export echo-lp: func(l: list<point>) -> list<point>;
+  export echo-t: func(t: tuple<u32, string>) -> tuple<u32, string>;
+  export echo-ch: func(c: char) -> char;
+  export echo-u: func(r: result) -> result;
+  export div: func(a: u32, b: u32) -> result<u32, string>;
+}

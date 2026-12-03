@@ -7,8 +7,10 @@ extern "C" {
     pub fn init_workspace(div: &web_sys::Element, on_change: &js_sys::Function) -> bool;
     #[wasm_bindgen(js_name = setToolbox)]
     pub fn set_toolbox(toolbox_json: &str);
-    #[wasm_bindgen(js_name = setSignatures)]
-    pub fn set_signatures(imports_json: &str);
+    #[wasm_bindgen(js_name = setAnalysis)]
+    pub fn set_analysis(analysis_json: &str);
+    #[wasm_bindgen(js_name = defaultJson)]
+    pub fn default_json(type_key: &str) -> String;
     #[wasm_bindgen(js_name = setCurrentExport)]
     pub fn set_current_export(json: &str);
     #[wasm_bindgen(js_name = loadWorkspace)]

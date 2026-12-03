@@ -17,7 +17,7 @@ trunk serve            # http://127.0.0.1:8080  (pre_build hook runs `npm run bu
 trunk build --release  # static site in dist/
 ```
 
-JS-only check of the transpile-and-run path (needs `wasm-tools`; fixture `js/test/calc.wasm` is checked in):
+JS-only checks (fixtures are checked in; rebuild them with `js/test/build-fixtures.sh`, needs `wasm-tools`). `values.test.mjs` verifies value conversion/defaults and jco's value and `result` conventions against `conv.wasm`:
 
 ```sh
 cd crates/app/js && npm test
@@ -25,6 +25,6 @@ cd crates/app/js && npm test
 
 ## JS API (`js/src/cmb.js`)
 
-`createWorkspace(div, toolboxJson, initialStateJson)` (empty strings = defaults),
-`saveWorkspace() -> string`, `selectBlock(id)`, `highlightError(id, msg)`, `clearErrors()`,
-`transpileAndRun(bytes, fnName, args)`. The compile step is isolated in `src/compile.rs`.
+`initWorkspace`, `setToolbox`, `setAnalysis(analysisJson)` (imports, types, variable_types), `loadWorkspace`, `saveWorkspace`, `defaultJson(type)`,
+`runExport(bytes, target, args, imports)` (-> `{result, err, log}`), `highlightError`, `clearErrors`. Blocks live in `src/blocks.js`, value conversion in `src/values.js`.
+Smoke test: `PW=/path/to/playwright-core/index.mjs node js/test/smoke.mjs http://127.0.0.1:8089/` against a served `dist/`. The compile step is isolated in `src/compile.rs`.

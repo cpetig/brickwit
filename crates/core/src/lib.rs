@@ -10,12 +10,14 @@ pub mod blockly;
 pub mod blocks;
 pub mod codegen;
 pub mod component;
+pub mod compose;
 pub mod error;
 pub mod ir;
 #[cfg(feature = "wasm-bindgen")]
 pub mod js;
 pub mod project;
 pub mod typeck;
+pub mod types;
 
 pub use analysis::{Analysis, FuncInfo, ParamInfo, analyze};
 pub use error::CompileError;
@@ -43,6 +45,19 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
         })
         .collect::<Result<Vec<blockly::Workspace>, _>>()?;
     compile_workspaces_in(&world, &workspaces)
+}
+
+/// Compiles the project and composes the result with the wasm sources bound to its
+/// imports (`project.bindings`: import interface id -> source name). Bound imports are
+/// satisfied by the sources' exports (sources may in turn be bound to each other);
+/// unbound imports stay imports of the composed component. With no bindings this is
+/// [`compile_project`].
+pub fn compose_project(project: &Project) -> Result<Vec<u8>, CompileError> {
+    let component = compile_project(project)?;
+    if project.bindings.is_empty() {
+        return Ok(component);
+    }
+    compose::compose(&component, project)
 }
 
 /// Compiles one Blockly workspace per exported function into a component for `world`
@@ -89,7 +104,7 @@ fn compile_workspaces_in(
 
     let funcs = workspaces
         .iter()
-        .map(|ws| typeck::check_workspace(ws, &world.exports, &world.imports))
+        .map(|ws| typeck::check_workspace(ws, &world.exports, &world.imports, &world.types))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut seen = HashSet::new();

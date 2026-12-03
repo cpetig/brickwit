@@ -29,3 +29,8 @@ button { margin: 6px 6px 0 0; padding: 4px 10px; }
 .result { font-size: 16px; margin-top: 10px; font-family: monospace; }
 .error { color: #b00020; margin-top: 10px; white-space: pre-wrap; }
 #calllog { font-family: monospace; font-size: 12px; padding-left: 22px; }
+
+.param.stacked { flex-direction: column; align-items: stretch; gap: 2px; }
+textarea.arg.json { width: 100%; box-sizing: border-box; font-family: monospace; font-size: 12px; }
+.binding { margin: 4px 0; font-size: 12px; display: flex; flex-direction: column; }
+.result { white-space: pre-wrap; word-break: break-word; }

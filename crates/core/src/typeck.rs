@@ -7,8 +7,9 @@
 use crate::blockly::{Block, Workspace};
 use crate::error::{CompileError, Result};
 use crate::ir::*;
+use crate::types::TypeTable;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Checks one workspace and lowers its `cm_function` block to IR.
 /// `exports` are the exported functions of the world (the function is matched by export
@@ -17,6 +18,7 @@ pub fn check_workspace(
     ws: &Workspace,
     exports: &[FuncDecl],
     imports: &[FuncDecl],
+    types: &TypeTable,
 ) -> Result<Function> {
     let mut hats = ws.blocks.blocks.iter().filter(|b| b.ty == "cm_function");
     let hat = hats
@@ -42,17 +44,22 @@ pub fn check_workspace(
     let mut locals = Vec::new();
     let mut vars = HashMap::new();
     for v in &ws.variables {
-        let ty = Ty::from_wit_name(&v.ty).ok_or_else(|| {
+        let ty = types.parse(&v.ty).map_err(|e| {
             CompileError::new(format!(
-                "variable '{}' has unsupported type '{}'",
+                "variable '{}' has unsupported type '{}': {e}",
                 v.name, v.ty
             ))
         })?;
-        vars.insert(v.id.as_str(), (LocalId(locals.len() as u32), ty));
+        vars.insert(v.id.as_str(), (LocalId(locals.len() as u32), ty.clone()));
         locals.push(ty);
     }
 
-    let checker = Checker { sig, imports, vars };
+    let checker = Checker {
+        sig,
+        imports,
+        vars,
+        types,
+    };
     let body = checker.stmts(hat.input("BODY"))?;
     if sig.result.is_some() && !always_returns(&body) {
         return Err(CompileError::at(
@@ -74,6 +81,9 @@ fn always_returns(stmts: &[Stmt]) -> bool {
         StmtKind::If {
             then, otherwise, ..
         } => always_returns(then) && always_returns(otherwise),
+        StmtKind::Match {
+            cases, exhaustive, ..
+        } => *exhaustive && cases.iter().all(|c| always_returns(&c.body)),
         _ => false,
     })
 }
@@ -82,6 +92,7 @@ struct Checker<'a> {
     sig: &'a Signature,
     imports: &'a [FuncDecl],
     vars: HashMap<&'a str, (LocalId, Ty)>,
+    types: &'a TypeTable,
 }
 
 /// A literal as written in the workspace, before it has a type.
@@ -166,7 +177,7 @@ impl<'a> Checker<'a> {
 
     fn stmt(&self, b: &Block) -> Result<Stmt> {
         let kind = match b.ty.as_str() {
-            "cm_return" => match (self.sig.result, b.input("VALUE")) {
+            "cm_return" => match (&self.sig.result, b.input("VALUE")) {
                 (Some(ty), Some(v)) => StmtKind::Return(Some(self.typed_expr(v, ty)?)),
                 (Some(_), None) => {
                     return Err(CompileError::at(
@@ -184,8 +195,10 @@ impl<'a> Checker<'a> {
             },
             "variables_set" => {
                 let (id, ty) = self.var(b)?;
-                StmtKind::Set(id, self.typed_expr(require(b, "VALUE")?, ty)?)
+                StmtKind::Set(id, self.typed_expr(require(b, "VALUE")?, &ty)?)
             }
+            "cm_for_each" => self.for_each(b)?,
+            "cm_match" => self.match_stmt(b)?,
             "controls_if" => self.if_chain(b)?,
             "cm_call" => {
                 let (call, sig) = self.call(b)?;
@@ -198,7 +211,7 @@ impl<'a> Checker<'a> {
                 StmtKind::Expr(call)
             }
             "controls_whileUntil" => {
-                let mut cond = self.typed_expr(require(b, "BOOL")?, Ty::Bool)?;
+                let mut cond = self.typed_expr(require(b, "BOOL")?, &Ty::Bool)?;
                 match require_field(b, "MODE")? {
                     "WHILE" => {}
                     "UNTIL" => cond = not(&b.id, cond),
@@ -251,7 +264,7 @@ impl<'a> Checker<'a> {
     }
 
     fn branch(&self, b: &Block, i: u64, otherwise: Vec<Stmt>) -> Result<StmtKind> {
-        let cond = self.typed_expr(require(b, &format!("IF{i}"))?, Ty::Bool)?;
+        let cond = self.typed_expr(require(b, &format!("IF{i}"))?, &Ty::Bool)?;
         let then = self.stmts(b.input(&format!("DO{i}")))?;
         Ok(StmtKind::If {
             cond,
@@ -266,10 +279,122 @@ impl<'a> Checker<'a> {
         let id = b.field_var_id("VAR").ok_or_else(|| {
             CompileError::at(&b.id, format!("missing variable on '{}' block", b.ty))
         })?;
+        self.var_by_id(b, id)
+    }
+
+    fn var_by_id(&self, b: &Block, id: &str) -> Result<(LocalId, Ty)> {
         self.vars
             .get(id)
-            .copied()
+            .cloned()
             .ok_or_else(|| CompileError::at(&b.id, "reference to an undeclared variable"))
+    }
+
+    /// The type key in `extraState.type` of a generic block.
+    fn block_type(&self, b: &Block) -> Result<Ty> {
+        let key = b
+            .extra_state
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CompileError::at(&b.id, format!("'{}' block has no type", b.ty)))?;
+        self.types
+            .parse(key)
+            .map_err(|e| CompileError::at(&b.id, format!("invalid type '{key}': {e}")))
+    }
+
+    /// `for each` over a list.
+    fn for_each(&self, b: &Block) -> Result<StmtKind> {
+        let list = self.expr(require(b, "LIST")?, None)?;
+        let Ty::List(elem) = &list.ty else {
+            return Err(CompileError::at(
+                &list.block_id,
+                format!("expected a list, found {}", list.ty),
+            ));
+        };
+        let (var, var_ty) = self.var(b)?;
+        if var_ty != **elem {
+            return Err(CompileError::at(
+                &b.id,
+                format!("type mismatch: the loop variable is {var_ty} but the list holds {elem}"),
+            ));
+        }
+        Ok(StmtKind::ForEach {
+            var,
+            list,
+            body: self.stmts(b.input("DO"))?,
+        })
+    }
+
+    /// `match` over an enum, variant, option or result.
+    fn match_stmt(&self, b: &Block) -> Result<StmtKind> {
+        let ty = self.block_type(b)?;
+        let value = self.typed_expr(require(b, "VALUE")?, &ty)?;
+        let names: Vec<(String, Option<Ty>)> = if let Some(cs) = ty.enum_cases() {
+            cs.iter().map(|c| (c.clone(), None)).collect()
+        } else if let Some(cs) = ty.cases() {
+            cs
+        } else {
+            return Err(CompileError::at(
+                &b.id,
+                format!("cannot match on a value of type {ty}"),
+            ));
+        };
+        let listed = b
+            .extra_state
+            .get("cases")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CompileError::at(&b.id, "match block lists no cases"))?;
+        let mut seen = HashSet::new();
+        let mut cases = Vec::new();
+        for (i, entry) in listed.iter().enumerate() {
+            let name = entry
+                .get("case")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CompileError::at(&b.id, "match case without a name"))?;
+            let (index, (_, payload)) = names
+                .iter()
+                .enumerate()
+                .find(|(_, (n, _))| n == name)
+                .ok_or_else(|| {
+                    CompileError::at(&b.id, format!("type {ty} has no case '{name}'"))
+                })?;
+            if !seen.insert(index) {
+                return Err(CompileError::at(
+                    &b.id,
+                    format!("case '{name}' is listed twice"),
+                ));
+            }
+            let binding = match entry.get("var").and_then(Value::as_str) {
+                None => None,
+                Some(var) => {
+                    let Some(payload) = payload else {
+                        return Err(CompileError::at(
+                            &b.id,
+                            format!("case '{name}' has no payload to bind"),
+                        ));
+                    };
+                    let (id, var_ty) = self.var_by_id(b, var)?;
+                    if var_ty != *payload {
+                        return Err(CompileError::at(
+                            &b.id,
+                            format!(
+                                "type mismatch: case '{name}' carries {payload}, but the variable is {var_ty}"
+                            ),
+                        ));
+                    }
+                    Some(id)
+                }
+            };
+            cases.push(MatchCase {
+                index: index as u32,
+                binding,
+                body: self.stmts(b.input(&format!("DO{i}")))?,
+            });
+        }
+        Ok(StmtKind::Match {
+            value,
+            exhaustive: seen.len() == names.len(),
+            cases,
+        })
     }
 
     /// Checks a `cm_call` block against the import it names.
@@ -319,30 +444,26 @@ impl<'a> Checker<'a> {
             .params
             .iter()
             .enumerate()
-            .map(|(i, (_, ty))| self.typed_expr(require(b, &format!("ARG{i}"))?, *ty))
+            .map(|(i, (_, ty))| self.typed_expr(require(b, &format!("ARG{i}"))?, ty))
             .collect::<Result<_>>()?;
         Ok((Call { import, args }, sig))
     }
 
     /// Infers `b` and requires it to have type `ty`.
-    fn typed_expr(&self, b: &Block, ty: Ty) -> Result<Expr> {
+    fn typed_expr(&self, b: &Block, ty: &Ty) -> Result<Expr> {
         let e = self.expr(b, Some(ty))?;
-        if e.ty == ty {
+        if e.ty == *ty {
             Ok(e)
         } else {
             Err(CompileError::at(
                 &e.block_id,
-                format!(
-                    "type mismatch: expected {}, found {}",
-                    ty.name(),
-                    e.ty.name()
-                ),
+                format!("type mismatch: expected {ty}, found {}", e.ty),
             ))
         }
     }
 
     /// Infers the type of `b`; `hint` only influences untyped literals.
-    fn expr(&self, b: &Block, hint: Option<Ty>) -> Result<Expr> {
+    fn expr(&self, b: &Block, hint: Option<&Ty>) -> Result<Expr> {
         let (ty, kind) = match b.ty.as_str() {
             "math_number" => self.number(b, hint)?,
             "logic_boolean" => {
@@ -364,7 +485,7 @@ impl<'a> Checker<'a> {
                     .ok_or_else(|| {
                         CompileError::at(&b.id, format!("unknown parameter '{name}'"))
                     })?;
-                (*ty, ExprKind::Param(i as u32))
+                (ty.clone(), ExprKind::Param(i as u32))
             }
             "variables_get" => {
                 let (id, ty) = self.var(b)?;
@@ -372,7 +493,7 @@ impl<'a> Checker<'a> {
             }
             "cm_call" => {
                 let (call, sig) = self.call(b)?;
-                let ty = sig.result.ok_or_else(|| {
+                let ty = sig.result.clone().ok_or_else(|| {
                     CompileError::at(&b.id, "this function returns nothing, so it is no value")
                 })?;
                 (ty, ExprKind::Call(call))
@@ -389,7 +510,7 @@ impl<'a> Checker<'a> {
                 if !l.ty.is_numeric() {
                     return Err(CompileError::at(&b.id, "arithmetic needs numeric operands"));
                 }
-                (l.ty, ExprKind::Binary(op, Box::new(l), Box::new(r)))
+                (l.ty.clone(), ExprKind::Binary(op, Box::new(l), Box::new(r)))
             }
             "logic_compare" => {
                 let op = match require_field(b, "OP")? {
@@ -402,17 +523,25 @@ impl<'a> Checker<'a> {
                     other => return Err(unknown_op(b, other)),
                 };
                 let (l, r) = self.operands(b, None)?;
-                if !l.ty.is_numeric() && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                let ordered = l.ty.is_numeric() || l.ty == Ty::Char;
+                let equatable = ordered || matches!(l.ty, Ty::Bool | Ty::String) || l.ty.is_enum();
+                if !equatable {
                     return Err(CompileError::at(
                         &b.id,
-                        "bool values can only be compared for equality",
+                        format!("values of type {} cannot be compared", l.ty),
+                    ));
+                }
+                if !ordered && !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("{} values can only be compared for equality", l.ty),
                     ));
                 }
                 (Ty::Bool, ExprKind::Compare(op, Box::new(l), Box::new(r)))
             }
             "logic_operation" => {
-                let l = Box::new(self.typed_expr(require(b, "A")?, Ty::Bool)?);
-                let r = Box::new(self.typed_expr(require(b, "B")?, Ty::Bool)?);
+                let l = Box::new(self.typed_expr(require(b, "A")?, &Ty::Bool)?);
+                let r = Box::new(self.typed_expr(require(b, "B")?, &Ty::Bool)?);
                 match require_field(b, "OP")? {
                     "AND" => (Ty::Bool, ExprKind::And(l, r)),
                     "OR" => (Ty::Bool, ExprKind::Or(l, r)),
@@ -420,7 +549,170 @@ impl<'a> Checker<'a> {
                 }
             }
             "logic_negate" => {
-                return Ok(not(&b.id, self.typed_expr(require(b, "BOOL")?, Ty::Bool)?));
+                return Ok(not(&b.id, self.typed_expr(require(b, "BOOL")?, &Ty::Bool)?));
+            }
+            "text" => {
+                let text = require_field(b, "TEXT")?;
+                (Ty::String, ExprKind::Str(text.to_owned()))
+            }
+            "cm_text_join" => {
+                let l = self.typed_expr(require(b, "A")?, &Ty::String)?;
+                let r = self.typed_expr(require(b, "B")?, &Ty::String)?;
+                (Ty::String, ExprKind::TextJoin(Box::new(l), Box::new(r)))
+            }
+            "cm_text_length" => {
+                let v = self.typed_expr(require(b, "VALUE")?, &Ty::String)?;
+                (Ty::U32, ExprKind::TextLength(Box::new(v)))
+            }
+            "cm_char" => {
+                let text = require_field(b, "CHAR")?;
+                let mut chars = text.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => (Ty::Char, ExprKind::Const(Const::I32(c as i32))),
+                    _ => {
+                        return Err(CompileError::at(
+                            &b.id,
+                            "a char block needs exactly one Unicode character",
+                        ));
+                    }
+                }
+            }
+            "cm_list_create" => {
+                let ty = self.block_type(b)?;
+                let Ty::List(elem) = &ty else {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("expected a list type, found {ty}"),
+                    ));
+                };
+                let n = self.count(b, "itemCount", "ITEM");
+                let items = (0..n)
+                    .map(|i| self.typed_expr(require(b, &format!("ITEM{i}"))?, elem))
+                    .collect::<Result<_>>()?;
+                (ty.clone(), ExprKind::ListNew(items))
+            }
+            "cm_list_length" => {
+                let (list, _) = self.list_input(b, "VALUE")?;
+                (Ty::U32, ExprKind::ListLength(Box::new(list)))
+            }
+            "cm_list_get" => {
+                let (list, elem) = self.list_input(b, "LIST")?;
+                let index = self.typed_expr(require(b, "INDEX")?, &Ty::U32)?;
+                (elem, ExprKind::ListGet(Box::new(list), Box::new(index)))
+            }
+            "cm_list_append" => {
+                let (list, elem) = self.list_input(b, "LIST")?;
+                let item = self.typed_expr(require(b, "ITEM")?, &elem)?;
+                (
+                    list.ty.clone(),
+                    ExprKind::ListAppend(Box::new(list), Box::new(item)),
+                )
+            }
+            "cm_record" => {
+                let ty = self.block_type(b)?;
+                let (Some(_), Some(fields)) = (ty.field_names(), ty.fields()) else {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("expected a record type, found {ty}"),
+                    ));
+                };
+                let values = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| self.typed_expr(require(b, &format!("FIELD{i}"))?, t))
+                    .collect::<Result<_>>()?;
+                (ty, ExprKind::Aggregate(values))
+            }
+            "cm_field" => {
+                let ty = self.block_type(b)?;
+                let name = b
+                    .extra_state
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CompileError::at(&b.id, "field block names no field"))?;
+                let (Some(names), Some(fields)) = (ty.field_names(), ty.fields()) else {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("expected a record type, found {ty}"),
+                    ));
+                };
+                let i = names.iter().position(|n| n == name).ok_or_else(|| {
+                    CompileError::at(&b.id, format!("record {ty} has no field '{name}'"))
+                })?;
+                let v = self.typed_expr(require(b, "VALUE")?, &ty)?;
+                (fields[i].clone(), ExprKind::Field(Box::new(v), i as u32))
+            }
+            "cm_tuple" => {
+                let ty = self.block_type(b)?;
+                let Ty::Tuple(items) = &ty else {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("expected a tuple type, found {ty}"),
+                    ));
+                };
+                let values = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| self.typed_expr(require(b, &format!("ITEM{i}"))?, t))
+                    .collect::<Result<_>>()?;
+                (ty.clone(), ExprKind::Aggregate(values))
+            }
+            "cm_tuple_get" => {
+                let ty = self.block_type(b)?;
+                let Ty::Tuple(items) = &ty else {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("expected a tuple type, found {ty}"),
+                    ));
+                };
+                let i = b
+                    .extra_state
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .filter(|i| (*i as usize) < items.len())
+                    .ok_or_else(|| {
+                        CompileError::at(&b.id, format!("tuple index out of range for {ty}"))
+                    })? as usize;
+                let v = self.typed_expr(require(b, "VALUE")?, &ty)?;
+                (items[i].clone(), ExprKind::Field(Box::new(v), i as u32))
+            }
+            "cm_variant" => self.variant(b)?,
+            "cm_flags" => {
+                let ty = self.block_type(b)?;
+                let Some(names) = ty.flag_names() else {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("expected a flags type, found {ty}"),
+                    ));
+                };
+                let set = b
+                    .extra_state
+                    .get("set")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
+                let mut mask = 0u32;
+                for f in set {
+                    let name = f.as_str().unwrap_or_default();
+                    mask |= self.flag_bit(b, names, name, &ty)?;
+                }
+                (ty.clone(), ExprKind::Const(Const::I32(mask as i32)))
+            }
+            "cm_flags_has" => {
+                let ty = self.block_type(b)?;
+                let Some(names) = ty.flag_names() else {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("expected a flags type, found {ty}"),
+                    ));
+                };
+                let name = b
+                    .extra_state
+                    .get("flag")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mask = self.flag_bit(b, names, name, &ty)?;
+                let v = self.typed_expr(require(b, "VALUE")?, &ty)?;
+                (Ty::Bool, ExprKind::FlagsHas(Box::new(v), mask))
             }
             other => {
                 return Err(CompileError::at(
@@ -438,58 +730,141 @@ impl<'a> Checker<'a> {
 
     /// Checks the `A`/`B` inputs of a binary block so both get the same type.
     /// A literal operand adopts the type of the other side.
-    fn operands(&self, b: &Block, hint: Option<Ty>) -> Result<(Expr, Expr)> {
+    fn operands(&self, b: &Block, hint: Option<&Ty>) -> Result<(Expr, Expr)> {
         let (a, c) = (require(b, "A")?, require(b, "B")?);
         let is_lit = |x: &Block| x.ty == "math_number";
         let (l, r) = if is_lit(a) && !is_lit(c) {
             let r = self.expr(c, hint)?;
-            (self.expr(a, Some(r.ty))?, r)
+            (self.expr(a, Some(&r.ty))?, r)
         } else {
             let l = self.expr(a, hint)?;
-            let r = self.expr(c, Some(l.ty))?;
+            let r = self.expr(c, Some(&l.ty))?;
             (l, r)
         };
         if l.ty != r.ty {
             return Err(CompileError::at(
                 &b.id,
-                format!(
-                    "type mismatch: operands are {} and {}",
-                    l.ty.name(),
-                    r.ty.name()
-                ),
+                format!("type mismatch: operands are {} and {}", l.ty, r.ty),
             ));
         }
         Ok((l, r))
     }
 
-    /// A literal takes the hinted numeric type, else `f64` if fractional, else `s32`.
-    fn number(&self, b: &Block, hint: Option<Ty>) -> Result<(Ty, ExprKind)> {
+    /// Number of positional inputs (`PREFIX0..`): `extraState[count_key]`, else the
+    /// number of connected ones.
+    fn count(&self, b: &Block, count_key: &str, prefix: &str) -> usize {
+        match b.extra_state.get(count_key).and_then(Value::as_u64) {
+            Some(n) => n as usize,
+            None => (0..)
+                .take_while(|i| b.input(&format!("{prefix}{i}")).is_some())
+                .count(),
+        }
+    }
+
+    /// Infers a list-typed input; returns the list expression and its element type.
+    fn list_input(&self, b: &Block, input: &str) -> Result<(Expr, Ty)> {
+        let list = self.expr(require(b, input)?, None)?;
+        match &list.ty {
+            Ty::List(elem) => {
+                let elem = (**elem).clone();
+                Ok((list, elem))
+            }
+            other => Err(CompileError::at(
+                &list.block_id,
+                format!("expected a list, found {other}"),
+            )),
+        }
+    }
+
+    fn flag_bit(&self, b: &Block, names: &[String], name: &str, ty: &Ty) -> Result<u32> {
+        names
+            .iter()
+            .position(|n| n == name)
+            .map(|i| 1u32 << i)
+            .ok_or_else(|| CompileError::at(&b.id, format!("flags {ty} has no flag '{name}'")))
+    }
+
+    /// `cm_variant`: a case of an enum, variant, option or result.
+    fn variant(&self, b: &Block) -> Result<(Ty, ExprKind)> {
+        let ty = self.block_type(b)?;
+        let case = b
+            .extra_state
+            .get("case")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CompileError::at(&b.id, "variant block names no case"))?;
+        let no_case = || CompileError::at(&b.id, format!("type {ty} has no case '{case}'"));
+        if let Some(cs) = ty.enum_cases() {
+            let i = cs.iter().position(|c| c == case).ok_or_else(no_case)?;
+            if b.input("VALUE").is_some() {
+                return Err(CompileError::at(&b.id, "enum cases carry no value"));
+            }
+            return Ok((ty.clone(), ExprKind::Const(Const::I32(i as i32))));
+        }
+        let cases = ty.cases().ok_or_else(|| {
+            CompileError::at(&b.id, format!("expected a variant-like type, found {ty}"))
+        })?;
+        let (i, (_, payload)) = cases
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _))| n == case)
+            .ok_or_else(no_case)?;
+        let payload = match payload {
+            Some(t) => Some(Box::new(self.typed_expr(require(b, "VALUE")?, t)?)),
+            None => {
+                if b.input("VALUE").is_some() {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("case '{case}' carries no value"),
+                    ));
+                }
+                None
+            }
+        };
+        Ok((
+            ty.clone(),
+            ExprKind::Variant {
+                case: i as u32,
+                payload,
+            },
+        ))
+    }
+
+    /// A literal takes the hinted integer or float type, else `f64` if fractional, else
+    /// `s32`.
+    fn number(&self, b: &Block, hint: Option<&Ty>) -> Result<(Ty, ExprKind)> {
         let err = |msg: String| CompileError::at(&b.id, msg);
         let num =
             Num::parse(b.field("NUM")).ok_or_else(|| err("missing or invalid NUM field".into()))?;
-        let ty = hint.filter(|t| t.is_numeric()).unwrap_or(match num {
-            Num::Float(_) => Ty::F64,
-            Num::Int(_) => Ty::S32,
-        });
-        let c = match (ty, num) {
+        let ty = hint
+            .filter(|t| t.is_numeric())
+            .cloned()
+            .unwrap_or(match num {
+                Num::Float(_) => Ty::F64,
+                Num::Int(_) => Ty::S32,
+            });
+        let c = match (&ty, num) {
             (Ty::F32, Num::Int(i)) => Const::F32(i as f32),
             (Ty::F32, Num::Float(f)) => Const::F32(f as f32),
             (Ty::F64, Num::Int(i)) => Const::F64(i as f64),
             (Ty::F64, Num::Float(f)) => Const::F64(f),
             (_, Num::Float(_)) => {
-                return Err(err(format!(
-                    "fractional literal cannot be used as {}",
-                    ty.name()
-                )));
+                return Err(err(format!("fractional literal cannot be used as {ty}")));
             }
             (_, Num::Int(i)) => {
-                let out_of_range = || err(format!("literal {i} is out of range for {}", ty.name()));
-                match ty {
-                    Ty::S32 => Const::I32(i32::try_from(i).map_err(|_| out_of_range())?),
-                    Ty::U32 => Const::I32(u32::try_from(i).map_err(|_| out_of_range())? as i32),
-                    Ty::S64 => Const::I64(i64::try_from(i).map_err(|_| out_of_range())?),
-                    Ty::U64 => Const::I64(u64::try_from(i).map_err(|_| out_of_range())? as i64),
-                    _ => unreachable!("floats and bool handled above"),
+                let bits = ty.int_bits();
+                let (lo, hi) = if ty.is_signed() {
+                    (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+                } else {
+                    (0, (1i128 << bits) - 1)
+                };
+                if i < lo || i > hi {
+                    return Err(err(format!("literal {i} is out of range for {ty}")));
+                }
+                if bits <= 32 {
+                    // Signed values are sign-extended, unsigned zero-extended (as i32 bits).
+                    Const::I32(i as i64 as i32)
+                } else {
+                    Const::I64(i as i64)
                 }
             }
         };

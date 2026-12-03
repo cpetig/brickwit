@@ -4,7 +4,29 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const MATH_WIT: &str = "package dep:math;\n\ninterface ops {\n  square: func(x: s32) -> s32;\n  log: func(v: s32);\n}\n";
-const DEMO_WIT: &str = "package cm:demo;\n\ninterface stats {\n  mean: func(a: f64, b: f64) -> f64;\n}\n\nworld demo {\n  import dep:math/ops;\n  export calc: func(a: s32, b: s32) -> s32;\n  export stats;\n}\n";
+const DEMO_WIT: &str = "package cm:demo;
+
+interface stats {
+  mean: func(a: f64, b: f64) -> f64;
+}
+
+interface shapes {
+  record point { x: s32, y: s32 }
+  variant shape { circle(s32), rect(point), empty }
+  make-rect: func(w: s32, h: s32) -> shape;
+  area: func(s: shape) -> s32;
+}
+
+world demo {
+  import dep:math/ops;
+  export calc: func(a: s32, b: s32) -> s32;
+  export greet: func(name: string) -> string;
+  export total: func(items: list<s32>) -> s32;
+  export fib3: func(a: s32, b: s32) -> list<s32>;
+  export stats;
+  export shapes;
+}
+";
 
 /// A workspace holding only the (non-deletable) `cm_function` block for export `key`.
 pub fn empty_workspace(key: &str) -> Value {
@@ -36,6 +58,98 @@ fn workspace(f: Value) -> Value {
     json!({"blocks": {"languageVersion": 0, "blocks": [f]}})
 }
 
+/// Workspace with typed variables `(id, name, type)`.
+fn workspace_vars(f: Value, vars: &[(&str, &str, &str)]) -> Value {
+    let vars: Vec<Value> = vars
+        .iter()
+        .map(|(id, name, ty)| json!({"id": id, "name": name, "type": ty}))
+        .collect();
+    json!({"blocks": {"languageVersion": 0, "blocks": [f]}, "variables": vars})
+}
+
+fn num(n: i64) -> Value {
+    json!({"type": "math_number", "fields": {"NUM": n}})
+}
+
+fn text(t: &str) -> Value {
+    json!({"type": "text", "fields": {"TEXT": t}})
+}
+
+fn var_get(id: &str) -> Value {
+    json!({"type": "variables_get", "fields": {"VAR": {"id": id}}})
+}
+
+fn arith(op: &str, a: Value, b: Value) -> Value {
+    json!({"type": "math_arithmetic", "fields": {"OP": op}, "inputs": {"A": {"block": a}, "B": {"block": b}}})
+}
+
+fn ret(v: Value) -> Value {
+    json!({"type": "cm_return", "inputs": {"VALUE": {"block": v}}})
+}
+
+/// Chain statements via `next`.
+fn chain(mut stmts: Vec<Value>) -> Value {
+    let mut tail = stmts.pop().expect("at least one statement");
+    while let Some(mut prev) = stmts.pop() {
+        prev["next"] = json!({"block": tail});
+        tail = prev;
+    }
+    tail
+}
+
+const SHAPE: &str = "cm:demo/shapes#shape";
+const POINT: &str = "cm:demo/shapes#point";
+
+/// The M3 part of the demo: strings, lists, a record and a variant.
+fn rich_workspaces(workspaces: &mut BTreeMap<String, Value>) {
+    // greet(name) = "Hello, " ++ name ++ "!"
+    let greet = ret(json!({"type": "cm_text_join", "inputs": {
+        "A": {"block": {"type": "cm_text_join", "inputs": {"A": {"block": text("Hello, ")}, "B": {"block": param("name")}}}},
+        "B": {"block": text("!")}}}));
+    workspaces.insert("greet".into(), workspace(function_block("greet", Some(greet))));
+
+    // total(items): sum = 0; for each x in items { sum = sum + x }; return sum
+    let set_sum = |v: Value| json!({"type": "variables_set", "fields": {"VAR": {"id": "v_sum"}}, "inputs": {"VALUE": {"block": v}}});
+    let each = json!({"type": "cm_for_each", "fields": {"VAR": {"id": "v_x"}},
+        "inputs": {"LIST": {"block": param("items")},
+            "DO": {"block": set_sum(arith("ADD", var_get("v_sum"), var_get("v_x")))}}});
+    let total = chain(vec![set_sum(num(0)), each, ret(var_get("v_sum"))]);
+    workspaces.insert(
+        "total".into(),
+        workspace_vars(function_block("total", Some(total)), &[("v_sum", "sum", "s32"), ("v_x", "x", "s32")]),
+    );
+
+    // fib3(a, b) = [a, b] ++ [a + b]
+    let list2 = json!({"type": "cm_list_create", "extraState": {"type": "list<s32>", "itemCount": 2},
+        "inputs": {"ITEM0": {"block": param("a")}, "ITEM1": {"block": param("b")}}});
+    let fib3 = ret(json!({"type": "cm_list_append", "inputs": {
+        "LIST": {"block": list2}, "ITEM": {"block": arith("ADD", param("a"), param("b"))}}}));
+    workspaces.insert("fib3".into(), workspace(function_block("fib3", Some(fib3))));
+
+    // make-rect(w, h) = rect({x: w, y: h})
+    let make_rect_key = "cm:demo/shapes#make-rect";
+    let rect = ret(json!({"type": "cm_variant", "extraState": {"type": SHAPE, "case": "rect"}, "inputs": {"VALUE": {"block": {
+        "type": "cm_record", "extraState": {"type": POINT},
+        "inputs": {"FIELD0": {"block": param("w")}, "FIELD1": {"block": param("h")}}}}}}));
+    workspaces.insert(make_rect_key.into(), workspace(function_block(make_rect_key, Some(rect))));
+
+    // area(s): match s { circle(r) => r * r * 3, rect(p) => p.x * p.y, empty => (falls through) }; return 0
+    let area_key = "cm:demo/shapes#area";
+    let field = |f: &str| json!({"type": "cm_field", "extraState": {"type": POINT, "field": f}, "inputs": {"VALUE": {"block": var_get("v_p")}}});
+    let m = json!({"type": "cm_match",
+        "extraState": {"type": SHAPE, "cases": [
+            {"case": "circle", "var": "v_r"}, {"case": "rect", "var": "v_p"}, {"case": "empty", "var": null}]},
+        "inputs": {
+            "VALUE": {"block": param("s")},
+            "DO0": {"block": ret(arith("MULTIPLY", arith("MULTIPLY", var_get("v_r"), var_get("v_r")), num(3)))},
+            "DO1": {"block": ret(arith("MULTIPLY", field("x"), field("y")))}}});
+    let area = chain(vec![m, ret(num(0))]);
+    workspaces.insert(
+        area_key.into(),
+        workspace_vars(function_block(area_key, Some(area)), &[("v_r", "r", "s32"), ("v_p", "p", POINT)]),
+    );
+}
+
 /// The initial demo project: `calc(a, b) = square(a) + b` (also logging `square(a)`).
 pub fn demo() -> Project {
     // log(square(a)); return square(a) + b
@@ -59,6 +173,7 @@ pub fn demo() -> Project {
         "cm:demo/stats#mean".to_string(),
         workspace(function_block("cm:demo/stats#mean", Some(mean))),
     );
+    rich_workspaces(&mut workspaces);
     Project {
         version: 1,
         sources: vec![
@@ -67,5 +182,11 @@ pub fn demo() -> Project {
         ],
         world: "cm:demo/demo".into(),
         workspaces,
+        bindings: demo_bindings(),
     }
+}
+
+/// Bindings of the demo project (none: imports are stubbed until a source is bound in the UI).
+pub fn demo_bindings() -> std::collections::BTreeMap<String, String> {
+    std::collections::BTreeMap::new()
 }

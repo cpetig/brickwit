@@ -294,12 +294,14 @@ fn analysis() {
     p.sources.push(Source::wit(
         "extra.wit",
         "package cm:extra;
+         interface res { resource blob; }
          world w {
+           use res.{blob};
            /// Greets someone.
-           import greet: func(name: string) -> string;
+           import greet: func(name: borrow<blob>) -> own<blob>;
            import add: func(a: u64, b: u64) -> u64;
            export calc: func(a: s32) -> s32;
-           export bad: func(s: string);
+           export bad: func(s: borrow<blob>);
          }",
     ));
     let a = analyze(&p).unwrap();
@@ -325,10 +327,13 @@ fn analysis() {
     let greet = a.imports.iter().find(|f| f.func == "greet").unwrap();
     assert!(!greet.supported);
     assert_eq!(greet.docs, "Greets someone.");
-    assert_eq!(greet.result.as_deref(), Some("string"));
-    assert_eq!(
-        greet.unsupported_reason.as_deref(),
-        Some("type `string` not supported yet")
+    assert_eq!(greet.result.as_deref(), Some("blob"));
+    assert!(
+        greet
+            .unsupported_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("not supported yet")),
+        "{greet:?}"
     );
     let bad = a.exports.iter().find(|f| f.func == "bad").unwrap();
     assert!(!bad.supported);
@@ -347,6 +352,9 @@ fn analysis() {
             "Logic",
             "Loops",
             "Math",
+            "Text",
+            "Lists",
+            "Tuples",
             "Variables",
             "Function",
             "World imports"
@@ -404,14 +412,14 @@ fn unsupported_export_fails_compile() {
     let p = Project {
         sources: vec![Source::wit(
             "w.wit",
-            "package a:b; world w { export f: func(s: string); }",
+            "package a:b; interface res { resource blob; } world w { use res.{blob}; export f: func(s: borrow<blob>); }",
         )],
         world: "a:b/w".into(),
         ..Project::default()
     };
     let e = compile_project(&p).unwrap_err();
     assert!(
-        e.message.contains("export 'f'") && e.message.contains("string"),
+        e.message.contains("export 'f'") && e.message.contains("not supported"),
         "{e}"
     );
 }
@@ -482,7 +490,7 @@ fn unsupported_import_call_is_an_error() {
     let p = Project {
         sources: vec![Source::wit(
             "w.wit",
-            "package a:b; world w { import greet: func(n: string); export f: func(); }",
+            "package a:b; interface res { resource blob; } world w { use res.{blob}; import greet: func(n: borrow<blob>); export f: func(); }",
         )],
         world: "a:b/w".into(),
         workspaces: [(
@@ -494,7 +502,7 @@ fn unsupported_import_call_is_an_error() {
     };
     let e = compile_project(&p).unwrap_err();
     assert_eq!(e.block_id.as_deref(), Some("c"), "{e}");
-    assert!(e.message.contains("string"), "{e}");
+    assert!(e.message.contains("not supported"), "{e}");
 }
 
 #[test]

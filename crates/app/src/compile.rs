@@ -1,6 +1,7 @@
 //! Single integration point with `brickwit-core` (analysis, compilation), plus browser helpers
 //! (download, localStorage).
 use brickwit_core::{Analysis, Project};
+use std::collections::BTreeMap;
 use wasm_bindgen::JsCast;
 
 pub struct Failure {
@@ -21,8 +22,41 @@ pub fn analyze(project: &Project) -> Result<Analysis, Failure> {
     Ok(brickwit_core::analyze(project)?)
 }
 
-pub fn compile_project(project: &Project) -> Result<Vec<u8>, Failure> {
-    Ok(brickwit_core::compile_project(project)?)
+/// Import interface id -> name of the wasm source bound to it (project JSON `bindings`).
+pub type Bindings = BTreeMap<String, String>;
+
+/// Build the component to run: `compose_project`, i.e. our component composed with the bound sources
+/// (just the compiled component if there are no bindings).
+pub fn build(project: &Project, bindings: &Bindings) -> Result<Vec<u8>, Failure> {
+    let mut project = project.clone();
+    project.bindings = bindings.clone();
+    Ok(brickwit_core::compose_project(&project)?)
+}
+
+/// The analysis as JSON for the JS side (blocks are shaped from `imports`, `types`, `variable_types`) and for
+/// the bindings UI (`bindable`).
+pub fn analysis_json(a: &Analysis) -> serde_json::Value {
+    serde_json::to_value(a).unwrap_or(serde_json::Value::Null)
+}
+
+/// Project file JSON; `bindings` are the app's current ones (the signal is the source of truth).
+pub fn project_json(project: &Project, bindings: &Bindings) -> serde_json::Value {
+    let mut v = serde_json::to_value(project).unwrap_or(serde_json::Value::Null);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("bindings".into(), serde_json::json!(bindings));
+    }
+    v
+}
+
+/// Parse a project file (or the autosave) into the project and its bindings.
+pub fn project_from_json(text: &str) -> Result<(Project, Bindings), String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let bindings = v
+        .get("bindings")
+        .and_then(|b| serde_json::from_value::<Bindings>(b.clone()).ok())
+        .unwrap_or_default();
+    let project = serde_json::from_value::<Project>(v).map_err(|e| e.to_string())?;
+    Ok((project, bindings))
 }
 
 pub fn download(name: &str, mime: &str, bytes: &[u8]) {

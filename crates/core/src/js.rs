@@ -2,6 +2,7 @@
 
 use crate::{
     CompileError, Project, analyze, blockly::Workspace, compile_project, compile_workspaces,
+    compose_project,
 };
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -41,6 +42,15 @@ pub fn analyze_js(project_json: &str) -> Result<String, JsValue> {
 pub fn compile_project_js(project_json: &str) -> Result<Vec<u8>, JsValue> {
     parse_project(project_json)
         .and_then(|p| compile_project(&p))
+        .map_err(error_to_js)
+}
+
+/// Compiles a project and composes it with its bound wasm sources (see
+/// [`compose_project`]). Errors are thrown like in [`compile_js`].
+#[wasm_bindgen]
+pub fn compose_project_js(project_json: &str) -> Result<Vec<u8>, JsValue> {
+    parse_project(project_json)
+        .and_then(|p| compose_project(&p))
         .map_err(error_to_js)
 }
 

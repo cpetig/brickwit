@@ -11,10 +11,10 @@ a real `.wasm` component, without running a compiler toolchain in the
 browser. It can run the component in the page via
 [jco](https://github.com/bytecodealliance/jco) or download it.
 
-> Status: early development. M1 (block-to-component pipeline) and M2
-> (WIT-driven toolbox, imports, multiple exports) are done. M3 (rich types:
-> strings, lists, records and variants, plus composition with uploaded
-> components) is in progress. M4 (a notebook-style test view) is planned.
+> Status: early development. Done: M1 (block-to-component pipeline), M2
+> (WIT-driven toolbox, imports, multiple exports) and M3 (all WIT value types
+> except resources and async, plus composition with uploaded components). In
+> progress: M4 (notebook-style test view).
 > See [DESIGN.md](DESIGN.md).
 
 ## How it works

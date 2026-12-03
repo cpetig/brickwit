@@ -18,6 +18,10 @@ pub struct Project {
     /// Blockly workspace JSON per export key. A `BTreeMap` keeps the file diff-friendly.
     #[serde(default)]
     pub workspaces: BTreeMap<String, Value>,
+    /// Imported interface id (`ns:pkg/iface@ver`) -> name of the `wasm` source whose
+    /// export implements it (see [`crate::compose_project`]).
+    #[serde(default)]
+    pub bindings: BTreeMap<String, String>,
 }
 
 fn default_version() -> u32 {
@@ -31,6 +35,7 @@ impl Default for Project {
             sources: Vec::new(),
             world: String::new(),
             workspaces: BTreeMap::new(),
+            bindings: BTreeMap::new(),
         }
     }
 }

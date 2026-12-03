@@ -1,0 +1,505 @@
+// M3 blocks: all `cm_*` value/record/variant/list/text blocks, shaped from Analysis.types.
+// Inputs are positional (ITEM0.., FIELD0.., DO0..) and every block that depends on a type stores
+// its type key in `extraState.type` (see docs/m3-spec.md).
+import * as Blockly from 'blockly';
+import { parseType } from './values.js';
+
+/** Named type table (Analysis.types) and suggested variable types (Analysis.variable_types). */
+export const typeInfo = { types: {}, variableTypes: [] };
+export function setTypeInfo(types, variableTypes) {
+  typeInfo.types = types || {};
+  typeInfo.variableTypes = variableTypes || [];
+}
+
+export function hue(name) {
+  let h = 0;
+  for (const c of name || 'world') h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return h % 360;
+}
+
+// ---- type helpers -----------------------------------------------------------------------------
+/** Short display text of a type key: named types lose their interface prefix. */
+export function typeLabel(key) {
+  try { return label(parseType(key)); } catch { return key; }
+}
+function label(a) {
+  switch (a.k) {
+    case 'prim': return a.n;
+    case 'list': case 'option': return `${a.k}<${label(a.t)}>`;
+    case 'tuple': return `tuple<${a.ts.map(label).join(', ')}>`;
+    case 'result': return a.ok || a.err ? `result<${a.ok ? label(a.ok) : '_'}${a.err ? ', ' + label(a.err) : ''}>` : 'result';
+    default: return typeInfo.types[a.key]?.name ?? a.key.split('#').pop();
+  }
+}
+/** Key text of an AST node (inverse of parseType, for element/payload types). */
+export function keyOf(a) {
+  switch (a.k) {
+    case 'prim': return a.n;
+    case 'named': return a.key;
+    case 'list': case 'option': return `${a.k}<${keyOf(a.t)}>`;
+    case 'tuple': return `tuple<${a.ts.map(keyOf).join(', ')}>`;
+    default: return a.ok || a.err ? `result<${a.ok ? keyOf(a.ok) : '_'}${a.err ? ', ' + keyOf(a.err) : ''}>` : 'result';
+  }
+}
+function typeColour(key) {
+  if (key.startsWith('list<')) return 260;
+  if (key.startsWith('tuple<')) return 200;
+  if (key.startsWith('option<') || key.startsWith('result')) return 40;
+  return hue(key);
+}
+
+/** Cases of a variant-like type: [{name, type: key|null}], or null if the type has none. */
+export function casesOf(key) {
+  let a;
+  try { a = parseType(key); } catch { return null; }
+  if (a.k === 'option') return [{ name: 'some', type: keyOf(a.t) }, { name: 'none', type: null }];
+  if (a.k === 'result') return [{ name: 'ok', type: a.ok ? keyOf(a.ok) : null }, { name: 'err', type: a.err ? keyOf(a.err) : null }];
+  if (a.k === 'named') {
+    const d = typeInfo.types[a.key];
+    if (d?.kind === 'variant') return d.cases.map((c) => ({ name: c.name, type: c.type ?? null }));
+    if (d?.kind === 'enum') return d.cases.map((n) => ({ name: n, type: null }));
+  }
+  return null;
+}
+function defOf(key) {
+  try {
+    const a = parseType(key);
+    return a.k === 'named' ? typeInfo.types[a.key] ?? null : null;
+  } catch { return null; }
+}
+function tupleItems(key) {
+  try { const a = parseType(key); return a.k === 'tuple' ? a.ts.map(keyOf) : null; } catch { return null; }
+}
+function listElem(key) {
+  try { const a = parseType(key); return a.k === 'list' ? keyOf(a.t) : null; } catch { return null; }
+}
+
+// ---- shared block plumbing ------------------------------------------------------------------
+/** Remove inputs `prefix0..`, returning their children (unplugged) in order. */
+function detach(block, prefix) {
+  const kids = [];
+  for (let i = 0; block.getInput(prefix + i); i++) {
+    const c = block.getInput(prefix + i).connection?.targetBlock() ?? null;
+    if (c) c.unplug();
+    kids.push(c);
+  }
+  for (let i = 0; i < kids.length; i++) block.removeInput(prefix + i);
+  return kids;
+}
+function attach(input, child) {
+  if (!child || !input?.connection) return;
+  const c = child.outputConnection ?? child.previousConnection;
+  try { input.connection.connect(c); } catch { /* incompatible: leave the child unattached */ }
+}
+function warn(block, msg) { block.setWarningText(msg || null); }
+
+/**
+ * Dropdown that changes the block's `type_` through `block.setType_`. `filter` selects the suggested type keys
+ * from the variable types; "other..." asks for a free-form key (validated by core on build).
+ */
+function typePicker(block, filter) {
+  const f = new Blockly.FieldDropdown(() => {
+    const keys = new Set([block.type_, ...typeInfo.variableTypes.filter(filter)]);
+    return [...keys].map((k) => [typeLabel(k), k]).concat([['other…', '__other__']]);
+  }, (v) => {
+    if (v === '__other__') {
+      Blockly.dialog.prompt('Type (WIT syntax, e.g. list<u8>)', block.type_, (t) => {
+        if (t && t.trim()) setTimeout(() => block.setType_(t.trim()), 0);
+      });
+    } else if (v !== block.type_) setTimeout(() => block.setType_(v), 0);
+    return null;
+  });
+  f.SERIALIZABLE = false;
+  return f;
+}
+const unserial = (field) => { field.SERIALIZABLE = false; return field; };
+
+// ---- text -------------------------------------------------------------------------------------
+Blockly.Blocks['cm_text_join'] = {
+  init() {
+    this.appendValueInput('A').appendField('join');
+    this.appendValueInput('B').appendField('with');
+    this.setInputsInline(true);
+    this.setOutput(true, null);
+    this.setColour(160);
+    this.setTooltip('Concatenate two strings (new string).');
+  },
+};
+Blockly.Blocks['cm_text_length'] = {
+  init() {
+    this.appendValueInput('VALUE').appendField('length of text');
+    this.setOutput(true, null);
+    this.setColour(160);
+    this.setTooltip('Length of a string in UTF-8 bytes (u32).');
+  },
+};
+Blockly.Blocks['cm_char'] = {
+  init() {
+    this.appendDummyInput().appendField('char').appendField(
+      new Blockly.FieldTextInput('a', (v) => { const c = [...String(v ?? '')]; return c.length ? c[0] : null; }), 'CHAR');
+    this.setOutput(true, null);
+    this.setColour(160);
+    this.setTooltip('A single Unicode scalar value (char).');
+  },
+};
+
+// ---- lists ------------------------------------------------------------------------------------
+Blockly.Blocks['cm_list_create'] = {
+  init() {
+    this.type_ = 'list<s32>';
+    this.itemCount_ = 2;
+    this.setOutput(true, null);
+    this.setMutator(new Blockly.icons.MutatorIcon(['lists_create_with_item'], this));
+    this.shape_();
+  },
+  saveExtraState() { return { type: this.type_, itemCount: this.itemCount_ }; },
+  loadExtraState(s) {
+    this.type_ = s.type ?? this.type_;
+    this.itemCount_ = s.itemCount ?? 0;
+    this.shape_();
+  },
+  setType_(t) { this.type_ = t; this.shape_(); },
+  shape_(kids) {
+    kids ??= detach(this, 'ITEM');
+    if (this.getInput('HEAD')) this.removeInput('HEAD');
+    const elem = listElem(this.type_);
+    this.setColour(typeColour(this.type_));
+    warn(this, elem ? null : `not a list type: ${this.type_}`);
+    this.appendDummyInput('HEAD').appendField('list').appendField(typePicker(this, (k) => k.startsWith('list<')), 'TYPE');
+    for (let i = 0; i < this.itemCount_; i++) {
+      attach(this.appendValueInput('ITEM' + i), kids[i]);
+    }
+    this.getField('TYPE')?.setValue(this.type_);
+    this.setTooltip(`Create a ${typeLabel(this.type_)} from the given items. Use the mutator to change the item count.`);
+  },
+  decompose(ws) {
+    const container = ws.newBlock('lists_create_with_container');
+    container.initSvg();
+    let c = container.getInput('STACK').connection;
+    for (let i = 0; i < this.itemCount_; i++) {
+      const item = ws.newBlock('lists_create_with_item');
+      item.initSvg();
+      c.connect(item.previousConnection);
+      c = item.nextConnection;
+    }
+    return container;
+  },
+  compose(container) {
+    const old = detach(this, 'ITEM');
+    const kids = [];
+    let n = 0;
+    for (let it = container.getInputTargetBlock('STACK'); it; it = it.nextConnection?.targetBlock()) {
+      kids.push(it.valueConnection_ != null ? old[it.valueConnection_] ?? null : null);
+      n++;
+    }
+    // Item blocks remember which old input they stood for (set in saveConnections).
+    this.itemCount_ = n;
+    this.shape_(kids);
+  },
+  saveConnections(container) {
+    let i = 0;
+    for (let it = container.getInputTargetBlock('STACK'); it; it = it.nextConnection?.targetBlock()) {
+      it.valueConnection_ = i++;
+    }
+  },
+};
+
+Blockly.Blocks['cm_list_length'] = {
+  init() {
+    this.appendValueInput('VALUE').appendField('length of list');
+    this.setOutput(true, null);
+    this.setColour(260);
+    this.setTooltip('Number of items (u32).');
+  },
+};
+Blockly.Blocks['cm_list_get'] = {
+  init() {
+    this.appendValueInput('LIST').appendField('item of list');
+    this.appendValueInput('INDEX').appendField('at index');
+    this.setInputsInline(true);
+    this.setOutput(true, null);
+    this.setColour(260);
+    this.setTooltip('Item at a u32 index (0-based). Traps if the index is out of range.');
+  },
+};
+Blockly.Blocks['cm_list_append'] = {
+  init() {
+    this.appendValueInput('LIST').appendField('list');
+    this.appendValueInput('ITEM').appendField('append');
+    this.setInputsInline(true);
+    this.setOutput(true, null);
+    this.setColour(260);
+    this.setTooltip('A new list with the item added at the end (the original is unchanged).');
+  },
+};
+Blockly.Blocks['cm_for_each'] = {
+  init() {
+    this.appendValueInput('LIST').appendField('for each').appendField(new Blockly.FieldVariable('item'), 'VAR').appendField('in');
+    this.appendStatementInput('DO').appendField('do');
+    this.setPreviousStatement(true, null);
+    this.setNextStatement(true, null);
+    this.setColour(260);
+    this.setTooltip('Run the statements for each item of the list; the variable (of the item type) holds the item.');
+  },
+};
+
+// ---- records ----------------------------------------------------------------------------------
+Blockly.Blocks['cm_record'] = {
+  init() { this.type_ = ''; this.setOutput(true, null); },
+  saveExtraState() { return { type: this.type_ }; },
+  loadExtraState(s) { this.type_ = s.type ?? ''; this.shape_(); },
+  shape_() {
+    const kids = detach(this, 'FIELD');
+    if (this.getInput('HEAD')) this.removeInput('HEAD');
+    const d = defOf(this.type_);
+    this.setColour(typeColour(this.type_));
+    this.appendDummyInput('HEAD').appendField('new ' + typeLabel(this.type_));
+    if (d?.kind !== 'record') { warn(this, `unknown record type ${this.type_}`); return; }
+    warn(this, null);
+    d.fields.forEach((f, i) => {
+      attach(this.appendValueInput('FIELD' + i).setAlign(Blockly.inputs.Align.RIGHT).appendField(f.name), kids[i]);
+    });
+    this.setTooltip(`${this.type_}\n${d.docs || ''}`.trim());
+  },
+};
+Blockly.Blocks['cm_field'] = {
+  init() { this.type_ = ''; this.field_ = ''; this.setOutput(true, null); },
+  saveExtraState() { return { type: this.type_, field: this.field_ }; },
+  loadExtraState(s) { this.type_ = s.type ?? ''; this.field_ = s.field ?? ''; this.shape_(); },
+  shape_() {
+    const kid = this.getInput('VALUE')?.connection?.targetBlock() ?? null;
+    if (kid) kid.unplug();
+    if (this.getInput('VALUE')) this.removeInput('VALUE');
+    const d = defOf(this.type_);
+    this.setColour(typeColour(this.type_));
+    warn(this, d?.kind === 'record' && d.fields.some((f) => f.name === this.field_) ? null : `unknown field ${this.field_} of ${this.type_}`);
+    this.appendValueInput('VALUE').appendField(`${this.field_} of ${typeLabel(this.type_)}`);
+    attach(this.getInput('VALUE'), kid);
+    this.setTooltip(`Field ${this.field_} of ${this.type_}`);
+  },
+};
+
+// ---- variants / enums / option / result -------------------------------------------------------
+Blockly.Blocks['cm_variant'] = {
+  init() { this.type_ = ''; this.case_ = ''; this.setOutput(true, null); },
+  saveExtraState() { return { type: this.type_, case: this.case_ }; },
+  loadExtraState(s) { this.type_ = s.type ?? ''; this.case_ = s.case ?? ''; this.shape_(); },
+  setType_(t) {
+    this.type_ = t;
+    const cs = casesOf(t);
+    if (cs && !cs.some((c) => c.name === this.case_)) this.case_ = cs[0].name;
+    this.shape_();
+  },
+  shape_() {
+    const kid = this.getInput('VALUE')?.connection?.targetBlock() ?? null;
+    if (kid) kid.unplug();
+    for (const n of ['VALUE', 'HEAD']) if (this.getInput(n)) this.removeInput(n);
+    const cs = casesOf(this.type_);
+    const c = cs?.find((c) => c.name === this.case_);
+    this.setColour(typeColour(this.type_));
+    warn(this, c ? null : `unknown case ${this.case_} of ${this.type_}`);
+    const head = c?.type ? this.appendValueInput('VALUE') : this.appendDummyInput('HEAD');
+    const optLike = this.type_.startsWith('option<') || this.type_.startsWith('result');
+    if (optLike) {
+      head.appendField(typePicker(this, (k) => k.startsWith('option<') || k.startsWith('result')), 'TYPE');
+      this.getField('TYPE').setValue(this.type_);
+      head.appendField(this.case_);
+    } else head.appendField(`${typeLabel(this.type_)}: ${this.case_}`);
+    if (c?.type) attach(this.getInput('VALUE'), kid);
+    this.setTooltip(`${this.type_} case ${this.case_}${c?.type ? ' with ' + typeLabel(c.type) : ''}`);
+  },
+};
+
+const MATCH_ITEM = 'cm_match_item';
+Blockly.Blocks['cm_match_container'] = {
+  init() {
+    this.appendDummyInput().appendField('cases');
+    this.appendStatementInput('STACK');
+    this.setColour(20);
+    this.contextMenu = false;
+  },
+};
+Blockly.Blocks[MATCH_ITEM] = {
+  init() {
+    const blk = this;
+    this.cases_ = [];
+    this.appendDummyInput().appendField('case').appendField(
+      new Blockly.FieldDropdown(() => (blk.cases_.length ? blk.cases_.map((c) => [c, c]) : [['?', '']]), (v) => v), 'CASE');
+    this.setPreviousStatement(true, null);
+    this.setNextStatement(true, null);
+    this.setColour(20);
+    this.contextMenu = false;
+  },
+};
+Blockly.Blocks['cm_match'] = {
+  init() {
+    this.type_ = '';
+    this.cases_ = [];
+    this.setPreviousStatement(true, null);
+    this.setNextStatement(true, null);
+    this.setMutator(new Blockly.icons.MutatorIcon([MATCH_ITEM], this));
+  },
+  saveExtraState() {
+    return {
+      type: this.type_,
+      cases: this.cases_.map((c, i) => {
+        const f = this.getField('VAR' + i);
+        return { case: c.case, var: f ? f.getValue() || null : null };
+      }),
+    };
+  },
+  loadExtraState(s) {
+    this.type_ = s.type ?? '';
+    this.cases_ = (s.cases ?? []).map((c) => ({ case: c.case, var: c.var ?? null }));
+    this.shape_();
+  },
+  setType_(t) {
+    this.type_ = t;
+    const cs = casesOf(t);
+    this.cases_ = cs ? cs.map((c) => ({ case: c.name, var: null })) : [];
+    this.shape_();
+  },
+  /** `kids[i]` = block to attach to the statement input of case i. */
+  shape_(kids) {
+    kids ??= detach(this, 'DO');
+    if (this.getInput('VALUE')) this.removeInput('VALUE');
+    const cs = casesOf(this.type_) ?? [];
+    this.setColour(typeColour(this.type_));
+    warn(this, cs.length ? null : `cannot match on type ${this.type_}`);
+    const optLike = this.type_.startsWith('option<') || this.type_.startsWith('result');
+    const v = this.appendValueInput('VALUE').appendField('match');
+    if (optLike) {
+      v.appendField(typePicker(this, (k) => k.startsWith('option<') || k.startsWith('result')), 'TYPE');
+      this.getField('TYPE').setValue(this.type_);
+    } else v.appendField(typeLabel(this.type_));
+    this.cases_.forEach((c, i) => {
+      const info = cs.find((x) => x.name === c.case);
+      const inp = this.appendStatementInput('DO' + i).appendField(`case ${c.case}`);
+      if (info?.type) {
+        // Pass the existing variable's name so the field binds to it on init (a null name would create a stray
+        // default variable whenever an initialised block is reshaped).
+        const existing = c.var ? this.workspace.getVariableMap().getVariableById(c.var) : null;
+        const f = unserial(new Blockly.FieldVariable(existing ? existing.getName() : null, null, [info.type], info.type));
+        inp.appendField('as').appendField(f, 'VAR' + i);
+      }
+      attach(inp, kids[i]);
+    });
+    this.setTooltip(`Match on a ${this.type_} value. Use the mutator to choose which cases to handle.`);
+  },
+  decompose(ws) {
+    const container = ws.newBlock('cm_match_container');
+    container.initSvg();
+    const names = (casesOf(this.type_) ?? []).map((c) => c.name);
+    let c = container.getInput('STACK').connection;
+    for (const cs of this.cases_) {
+      const item = ws.newBlock(MATCH_ITEM);
+      item.cases_ = names;
+      item.initSvg();
+      item.setFieldValue(cs.case, 'CASE');
+      c.connect(item.previousConnection);
+      c = item.nextConnection;
+    }
+    return container;
+  },
+  compose(container) {
+    // Remember children and payload variables by case name; first match wins.
+    const old = new Map();
+    const oldVars = this.cases_.map((_, i) => this.getField('VAR' + i)?.getValue() ?? null);
+    const oldKids = detach(this, 'DO');
+    this.cases_.forEach((c, i) => {
+      if (!old.has(c.case)) old.set(c.case, { child: oldKids[i], v: oldVars[i] });
+    });
+    const cases = [];
+    const kids = [];
+    for (let it = container.getInputTargetBlock('STACK'); it; it = it.nextConnection?.targetBlock()) {
+      const name = it.getFieldValue('CASE');
+      const keep = old.get(name);
+      old.delete(name);
+      cases.push({ case: name, var: keep?.v ?? null });
+      kids.push(keep?.child ?? null);
+    }
+    this.cases_ = cases;
+    this.shape_(kids);
+    // children of dropped cases stay on the workspace
+  },
+};
+
+// ---- tuples -----------------------------------------------------------------------------------
+Blockly.Blocks['cm_tuple'] = {
+  init() { this.type_ = 'tuple<s32, s32>'; this.setOutput(true, null); this.shape_(); },
+  saveExtraState() { return { type: this.type_ }; },
+  loadExtraState(s) { this.type_ = s.type ?? this.type_; this.shape_(); },
+  setType_(t) { this.type_ = t; this.shape_(); },
+  shape_() {
+    const kids = detach(this, 'ITEM');
+    if (this.getInput('HEAD')) this.removeInput('HEAD');
+    const items = tupleItems(this.type_);
+    this.setColour(typeColour(this.type_));
+    warn(this, items ? null : `not a tuple type: ${this.type_}`);
+    this.appendDummyInput('HEAD').appendField('tuple').appendField(typePicker(this, (k) => k.startsWith('tuple<')), 'TYPE');
+    this.getField('TYPE').setValue(this.type_);
+    (items ?? []).forEach((t, i) => {
+      attach(this.appendValueInput('ITEM' + i).setAlign(Blockly.inputs.Align.RIGHT).appendField(`${i}: ${typeLabel(t)}`), kids[i]);
+    });
+    this.setTooltip('Build a tuple. Use the type picker to change the element types.');
+  },
+};
+Blockly.Blocks['cm_tuple_get'] = {
+  init() { this.type_ = 'tuple<s32, s32>'; this.index_ = 0; this.setOutput(true, null); this.shape_(); },
+  saveExtraState() { return { type: this.type_, index: this.index_ }; },
+  loadExtraState(s) { this.type_ = s.type ?? this.type_; this.index_ = s.index ?? 0; this.shape_(); },
+  setType_(t) { this.type_ = t; this.shape_(); },
+  shape_() {
+    const kid = this.getInput('VALUE')?.connection?.targetBlock() ?? null;
+    if (kid) kid.unplug();
+    if (this.getInput('VALUE')) this.removeInput('VALUE');
+    const items = tupleItems(this.type_);
+    this.setColour(typeColour(this.type_));
+    warn(this, items && this.index_ < items.length ? null : `bad tuple type or index: ${this.type_}[${this.index_}]`);
+    const inp = this.appendValueInput('VALUE').appendField('item');
+    const idx = unserial(new Blockly.FieldDropdown(() => (items ?? [null]).map((_, i) => [String(i), String(i)]), (v) => { this.index_ = Number(v); return v; }));
+    inp.appendField(idx, 'INDEX').appendField('of').appendField(typePicker(this, (k) => k.startsWith('tuple<')), 'TYPE');
+    this.getField('TYPE').setValue(this.type_);
+    idx.setValue(String(this.index_));
+    attach(inp, kid);
+    this.setTooltip('Element of a tuple.');
+  },
+};
+
+// ---- flags ------------------------------------------------------------------------------------
+Blockly.Blocks['cm_flags'] = {
+  init() { this.type_ = ''; this.set_ = []; this.setOutput(true, null); },
+  saveExtraState() {
+    const d = defOf(this.type_);
+    const set = d?.kind === 'flags' ? d.flags.filter((_, i) => this.getFieldValue('F' + i) === 'TRUE') : this.set_;
+    return { type: this.type_, set };
+  },
+  loadExtraState(s) { this.type_ = s.type ?? ''; this.set_ = s.set ?? []; this.shape_(); },
+  shape_() {
+    if (this.getInput('HEAD')) this.removeInput('HEAD');
+    const d = defOf(this.type_);
+    this.setColour(typeColour(this.type_));
+    warn(this, d?.kind === 'flags' ? null : `unknown flags type ${this.type_}`);
+    const inp = this.appendDummyInput('HEAD').appendField(typeLabel(this.type_));
+    (d?.flags ?? []).forEach((name, i) => {
+      inp.appendField(unserial(new Blockly.FieldCheckbox(this.set_.includes(name))), 'F' + i).appendField(name);
+    });
+    this.setTooltip(`A ${this.type_} value with the checked flags set.`);
+  },
+};
+Blockly.Blocks['cm_flags_has'] = {
+  init() { this.type_ = ''; this.flag_ = ''; this.setOutput(true, null); },
+  saveExtraState() { return { type: this.type_, flag: this.flag_ }; },
+  loadExtraState(s) { this.type_ = s.type ?? ''; this.flag_ = s.flag ?? ''; this.shape_(); },
+  shape_() {
+    const kid = this.getInput('VALUE')?.connection?.targetBlock() ?? null;
+    if (kid) kid.unplug();
+    if (this.getInput('VALUE')) this.removeInput('VALUE');
+    const d = defOf(this.type_);
+    this.setColour(typeColour(this.type_));
+    warn(this, d?.kind === 'flags' && d.flags.includes(this.flag_) ? null : `unknown flag ${this.flag_} of ${this.type_}`);
+    const inp = this.appendValueInput('VALUE').appendField(`has ${this.flag_} in`);
+    attach(inp, kid);
+    this.setTooltip(`True if flag ${this.flag_} of ${this.type_} is set (bool).`);
+  },
+};

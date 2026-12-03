@@ -4,60 +4,32 @@
 //! block it came from. It is deliberately structured (no gotos), so codegen maps
 //! it straight onto wasm blocks and loops.
 //!
-//! Growth path: M3 adds more `Ty` variants (string, list, record, variant, ...) whose
-//! canonical-ABI lowering/lifting lives in codegen; async adds suspending calls
-//! (a flag on [`Call`] / [`FuncDecl`]).
+//! # Value model (M3)
+//!
+//! Types are [`Ty`] trees (`types` module). Every value has a single *internal* wasm
+//! representation, independent of how it crosses a component boundary:
+//!
+//! * **Scalars** (`bool`, integers, floats, `char`, enums, flags) are one wasm value:
+//!   `i32` for everything up to 32 bits (small signed ints sign-extended, small
+//!   unsigned zero-extended, enums as their case index, flags as a bitmask), `i64`,
+//!   `f32`, `f64`.
+//! * **Memory values** (`string`, `list<T>`, records, tuples, variants, `option`,
+//!   `result`) are an `i32` *address* of the value laid out exactly as the canonical
+//!   ABI stores it in memory (a string/list is the 8-byte `(ptr, len)` cell, a variant
+//!   is its discriminant plus payload, ...). Field/element access of a compound is the
+//!   address plus an offset (zero-copy, nested values are inline); loading a scalar
+//!   reads memory. Values are immutable, so sharing addresses is safe and assignment is
+//!   an address copy. Construction allocates from the bump allocator (`cabi_realloc`,
+//!   never freed). Variables of memory types start out as a zeroed value (empty
+//!   string/list, first case of a variant, ...).
+//!
+//! Flattening happens only at the boundary of exports (lifting params, lowering the
+//! result) and import calls (lowering args, lifting the result); because the internal
+//! form *is* the memory form, spilled parameters and return pointers need no copying.
+//!
+//! Growth path: async adds suspending calls (a flag on [`Call`] / [`FuncDecl`]).
 
-/// Value types. Only flat primitives for now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ty {
-    Bool,
-    S32,
-    S64,
-    U32,
-    U64,
-    F32,
-    F64,
-}
-
-impl Ty {
-    pub fn from_wit_name(name: &str) -> Option<Ty> {
-        Some(match name {
-            "bool" => Ty::Bool,
-            "s32" => Ty::S32,
-            "s64" => Ty::S64,
-            "u32" => Ty::U32,
-            "u64" => Ty::U64,
-            "f32" => Ty::F32,
-            "f64" => Ty::F64,
-            _ => return None,
-        })
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Ty::Bool => "bool",
-            Ty::S32 => "s32",
-            Ty::S64 => "s64",
-            Ty::U32 => "u32",
-            Ty::U64 => "u64",
-            Ty::F32 => "f32",
-            Ty::F64 => "f64",
-        }
-    }
-
-    pub fn is_numeric(self) -> bool {
-        self != Ty::Bool
-    }
-
-    pub fn is_float(self) -> bool {
-        matches!(self, Ty::F32 | Ty::F64)
-    }
-
-    pub fn is_signed(self) -> bool {
-        matches!(self, Ty::S32 | Ty::S64)
-    }
-}
+pub use crate::types::Ty;
 
 /// A function signature, taken from the WIT world.
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +96,28 @@ pub enum StmtKind {
     },
     /// A call evaluated for its effects (only result-less calls so far).
     Expr(Call),
+    /// Runs the bodies of the listed cases (others do nothing). `value` is an enum,
+    /// variant, option or result; `binding` receives the case payload.
+    Match {
+        value: Expr,
+        cases: Vec<MatchCase>,
+        /// Every case of the type is listed.
+        exhaustive: bool,
+    },
+    /// Runs `body` for every element of `list`, bound to `var`.
+    ForEach {
+        var: LocalId,
+        list: Expr,
+        body: Vec<Stmt>,
+    },
+}
+
+#[derive(Debug)]
+pub struct MatchCase {
+    /// Case index (discriminant).
+    pub index: u32,
+    pub binding: Option<LocalId>,
+    pub body: Vec<Stmt>,
 }
 
 /// Call of an imported function.
@@ -154,10 +148,33 @@ pub enum ExprKind {
     Or(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
     Call(Call),
+    /// String literal (UTF-8).
+    Str(String),
+    TextJoin(Box<Expr>, Box<Expr>),
+    /// Length in bytes (`u32`).
+    TextLength(Box<Expr>),
+    /// `list<T>` (`T` from the expression type) from its items.
+    ListNew(Vec<Expr>),
+    ListLength(Box<Expr>),
+    /// Element at index (`u32`); traps when out of range.
+    ListGet(Box<Expr>, Box<Expr>),
+    /// A new list: the list with the item appended.
+    ListAppend(Box<Expr>, Box<Expr>),
+    /// Record (fields in declaration order) or tuple (elements in order).
+    Aggregate(Vec<Expr>),
+    /// Field / element `index` of a record or tuple.
+    Field(Box<Expr>, u32),
+    /// A case of a variant, `option` or `result` (enums are `Const`s).
+    Variant {
+        case: u32,
+        payload: Option<Box<Expr>>,
+    },
+    /// Whether any flag in the mask is set.
+    FlagsHas(Box<Expr>, u32),
 }
 
-/// Literal in its core wasm representation (`bool`/`u32` are carried as `I32`,
-/// `u64` as `I64`).
+/// Literal in its core wasm representation (`bool`, `char`, enums, flags and integers up
+/// to 32 bits are carried as `I32`; 64-bit integers as `I64`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Const {
     I32(i32),

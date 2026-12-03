@@ -1,6 +1,8 @@
 //! Generates the Blockly toolbox from the world's imports.
 
 use crate::analysis::FuncInfo;
+use crate::component::World;
+use crate::types::{Ty, TypeDef};
 use serde_json::{Value, json};
 
 /// Name of the category holding calls of world-level imported functions.
@@ -30,11 +32,85 @@ fn call_block(f: &FuncInfo) -> Value {
     })
 }
 
-/// The `categoryToolbox` with the fixed categories followed by one category per
-/// imported interface (world-level functions go to "World imports"). Only supported
-/// functions get a block.
-pub fn toolbox(imports: &[FuncInfo]) -> Value {
-    let mut contents = vec![
+/// A `cm_*` block with its `extraState`.
+fn generic(ty: &str, extra: Value) -> Value {
+    json!({ "kind": "block", "type": ty, "extraState": extra })
+}
+
+fn match_block(ty: &Ty, cases: &[String]) -> Value {
+    let cases: Vec<Value> = cases
+        .iter()
+        .map(|c| json!({ "case": c, "var": null }))
+        .collect();
+    generic("cm_match", json!({ "type": ty.key(), "cases": cases }))
+}
+
+/// Blocks to construct, take apart and match a type (records, variants, enums, flags,
+/// options, results).
+fn type_blocks(ty: &Ty) -> Vec<Value> {
+    let key = ty.key();
+    let mut out = Vec::new();
+    if let Some(names) = ty.field_names() {
+        out.push(generic("cm_record", json!({ "type": key })));
+        for f in names {
+            out.push(generic("cm_field", json!({ "type": key, "field": f })));
+        }
+    } else if let Some(flags) = ty.flag_names() {
+        out.push(generic("cm_flags", json!({ "type": key, "set": [] })));
+        for f in flags {
+            out.push(generic("cm_flags_has", json!({ "type": key, "flag": f })));
+        }
+    } else if let Some(cases) = ty.enum_cases() {
+        for c in cases {
+            out.push(generic("cm_variant", json!({ "type": key, "case": c })));
+        }
+        out.push(match_block(ty, cases));
+    } else if let Some(cases) = ty.cases() {
+        for (c, _) in &cases {
+            out.push(generic("cm_variant", json!({ "type": key, "case": c })));
+        }
+        let names: Vec<String> = cases.into_iter().map(|(c, _)| c).collect();
+        out.push(match_block(ty, &names));
+    }
+    out
+}
+
+/// Toolbox for a project without a selected world.
+pub fn toolbox_empty() -> Value {
+    json!({ "kind": "categoryToolbox", "contents": fixed_categories(&[], &[]) })
+}
+
+/// The standard categories; `lists` / `tuples` are extra list / tuple types to offer.
+fn fixed_categories(lists: &[Ty], tuples: &[Ty]) -> Vec<Value> {
+    let mut list_blocks = vec![generic(
+        "cm_list_create",
+        json!({ "type": "list<s32>", "itemCount": 2 }),
+    )];
+    list_blocks.extend(
+        lists
+            .iter()
+            .map(|t| generic("cm_list_create", json!({ "type": t.key(), "itemCount": 2 }))),
+    );
+    list_blocks.extend(["cm_list_length", "cm_list_get", "cm_list_append"].map(block));
+    let mut tuple_blocks = vec![
+        generic("cm_tuple", json!({ "type": "tuple<s32, s32>" })),
+        generic(
+            "cm_tuple_get",
+            json!({ "type": "tuple<s32, s32>", "index": 0 }),
+        ),
+    ];
+    for t in tuples {
+        if let Ty::Tuple(items) = t {
+            tuple_blocks.push(generic("cm_tuple", json!({ "type": t.key() })));
+            for i in 0..items.len() {
+                tuple_blocks.push(generic(
+                    "cm_tuple_get",
+                    json!({ "type": t.key(), "index": i }),
+                ));
+            }
+        }
+    }
+    vec![
         category(
             "Logic",
             210,
@@ -48,7 +124,11 @@ pub fn toolbox(imports: &[FuncInfo]) -> Value {
             .map(block)
             .to_vec(),
         ),
-        category("Loops", 120, vec![block("controls_whileUntil")]),
+        category(
+            "Loops",
+            120,
+            vec![block("controls_whileUntil"), block("cm_for_each")],
+        ),
         category(
             "Math",
             230,
@@ -57,23 +137,88 @@ pub fn toolbox(imports: &[FuncInfo]) -> Value {
                 block("math_arithmetic"),
             ],
         ),
+        category(
+            "Text",
+            160,
+            vec![
+                json!({ "kind": "block", "type": "text", "fields": { "TEXT": "" } }),
+                block("cm_text_join"),
+                block("cm_text_length"),
+                json!({ "kind": "block", "type": "cm_char", "fields": { "CHAR": "a" } }),
+            ],
+        ),
+        category("Lists", 260, list_blocks),
+        category("Tuples", 40, tuple_blocks),
         json!({ "kind": "category", "name": "Variables", "custom": "CMB_TYPED_VARIABLES" }),
         category("Function", 290, vec![block("cm_param"), block("cm_return")]),
-    ];
+    ]
+}
 
-    // One category per interface, in order of first appearance.
-    let mut groups: Vec<(&str, Vec<Value>)> = Vec::new();
-    for f in imports.iter().filter(|f| f.supported) {
+/// The `categoryToolbox`: the fixed categories, "Option & Result" for the option and
+/// result types used in the world, then one category per interface (in order of first
+/// appearance) with the calls of its imported functions followed by the blocks for its
+/// named types. Types defined at world level go to "World types". Only supported
+/// functions get a block.
+pub fn toolbox(world: &World) -> Value {
+    let used = world.signature_types();
+    let mut lists = Vec::new();
+    let mut tuples = Vec::new();
+    let mut variants = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for t in &used {
+        t.walk(&mut |t| {
+            if !seen.insert(t.key()) {
+                return;
+            }
+            match t {
+                Ty::List(_) => lists.push(t.clone()),
+                Ty::Tuple(_) => tuples.push(t.clone()),
+                Ty::Option(_) | Ty::Result(..) => variants.push(t.clone()),
+                _ => {}
+            }
+        });
+    }
+    let mut contents = fixed_categories(&lists, &tuples);
+    if !variants.is_empty() {
+        let blocks = variants.iter().flat_map(type_blocks).collect();
+        contents.push(category("Option & Result", 20, blocks));
+    }
+
+    let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut group = |name: &str| -> usize {
+        groups
+            .iter()
+            .position(|(n, _)| n == name)
+            .unwrap_or_else(|| {
+                groups.push((name.to_owned(), Vec::new()));
+                groups.len() - 1
+            })
+    };
+    let mut entries: Vec<(usize, Value)> = Vec::new();
+    for f in world.import_info.iter().filter(|f| f.supported) {
         let name = f.iface.as_deref().unwrap_or(WORLD_IMPORTS);
-        match groups.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, blocks)) => blocks.push(call_block(f)),
-            None => groups.push((name, vec![call_block(f)])),
-        }
+        entries.push((group(name), call_block(f)));
+    }
+    for (key, n) in &world.types.named {
+        let name = key
+            .rsplit_once('#')
+            .map_or("World types", |(iface, _)| iface);
+        let ty = Ty::Named(n.clone());
+        let blocks = match &n.def {
+            TypeDef::Record(_) | TypeDef::Variant(_) | TypeDef::Enum(_) | TypeDef::Flags(_) => {
+                type_blocks(&ty)
+            }
+        };
+        let g = group(name);
+        entries.extend(blocks.into_iter().map(|b| (g, b)));
+    }
+    for (g, b) in entries {
+        groups[g].1.push(b);
     }
     contents.extend(
         groups
             .into_iter()
-            .map(|(name, blocks)| category(name, hue(name), blocks)),
+            .map(|(name, blocks)| category(&name, hue(&name), blocks)),
     );
     json!({ "kind": "categoryToolbox", "contents": contents })
 }

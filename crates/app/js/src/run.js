@@ -1,47 +1,13 @@
 import { generate } from '@bytecodealliance/jco/component';
 import { WASIShim } from '@bytecodealliance/preview2-shim/instantiation';
 
-/** kebab-case WIT name -> camelCase JS name, as jco does for function names. */
-export function camel(name) {
-  return name.replace(/-([a-z0-9])/g, (_, c) => c.toUpperCase());
-}
+import { camel, defaultValue, fmt, parseArg, pretty } from './values.js';
 
-/** Display a value (BigInt-safe, JSON-ish). */
-export function fmt(v) {
-  if (typeof v === 'bigint') return v.toString();
-  if (typeof v === 'string') return JSON.stringify(v);
-  if (v === undefined) return '()';
-  if (Array.isArray(v)) return '[' + v.map(fmt).join(', ') + ']';
-  if (v && typeof v === 'object') {
-    return '{' + Object.entries(v).map(([k, x]) => `${k}: ${fmt(x)}`).join(', ') + '}';
-  }
-  return String(v);
-}
+export { camel, fmt, parseArg, pretty };
 
-/** Default (stub) value of a WIT type given as text. */
-export function defaultFor(ty) {
-  if (!ty) return undefined;
-  switch (ty) {
-    case 's64': case 'u64': return 0n;
-    case 'bool': return false;
-    case 's8': case 's16': case 's32': case 'u8': case 'u16': case 'u32': case 'f32': case 'f64': return 0;
-    case 'string': return '';
-    case 'char': return 'a';
-  }
-  if (ty.startsWith('list<')) return [];
-  return undefined;
-}
-
-/** Parse a user-entered string into a JS value for a WIT type. */
-export function parseArg(ty, s) {
-  s = String(s).trim();
-  switch (ty) {
-    case 's64': case 'u64': return BigInt(s === '' ? '0' : s);
-    case 'bool': return s === 'true' || s === '1';
-    case 'f32': case 'f64': return s === '' ? 0 : Number(s);
-    case 's32': case 'u32': return s === '' ? 0 : Number(s);
-    default: return s;
-  }
+/** Default (stub) return value of a WIT type key (`result` -> its ok value). */
+export function defaultFor(ty, types) {
+  return ty ? defaultValue(ty, types, true) : undefined;
 }
 
 function stripVersion(iface) {
@@ -50,14 +16,14 @@ function stripVersion(iface) {
 }
 
 /**
- * Build the jco instantiation-mode import object. Verified naming (jco 1.43, see test/run.test.mjs):
- *  - interface import `ns:pkg/iface@ver`: the generated JS reads `imports["ns:pkg/iface"]`
- *    (version stripped; the generated .d.ts claims the versioned name, so both keys are set);
- *    the value is an object keyed by camelCase function names (`big-add` -> `bigAdd`);
- *  - world-level import function `my-fn`: key `my-fn` (kebab, unchanged), value `{ default: fn }`.
- * `wasi:*` interfaces come from preview2-shim where it has them, else they are stubbed.
+ * Build the jco instantiation-mode import object for the given imports (stubs). Verified naming (jco, see
+ * test/run.test.mjs): interface import `ns:pkg/iface@ver`: the generated JS reads `imports["ns:pkg/iface"]`
+ * (version stripped; both keys are set); value = object keyed by camelCase function names; world-level import
+ * function `my-fn`: key `my-fn`, value `{ default: fn }`. `wasi:*` interfaces come from preview2-shim
+ * where it has them. Result convention for stubs: a function whose result is `result<T,E>` returns the ok
+ * value; throwing any value makes jco report `err` (payload = thrown value or its `.payload`).
  */
-export function buildImports(imports, log) {
+export function buildImports(imports, log, types = {}) {
   const obj = {};
   let wasi = null;
   const setIface = (iface, value) => {
@@ -71,11 +37,7 @@ export function buildImports(imports, log) {
       if (shim) { setIface(f.iface, shim); continue; }
     }
     const label = f.iface ? `${f.iface}.${f.func}` : f.func;
-    const fn = (...args) => {
-      const ret = defaultFor(f.result);
-      log.push(`${label}(${args.map(fmt).join(', ')})${f.result ? ' -> ' + fmt(ret) : ''}`);
-      return ret;
-    };
+    const fn = stubFn(label, f.result, types, log);
     if (f.iface) {
       const o = obj[stripVersion(f.iface)] ?? {};
       o[camel(f.func)] = fn;
@@ -85,14 +47,36 @@ export function buildImports(imports, log) {
   return obj;
 }
 
+function stubFn(label, resultType, types, log) {
+  return (...args) => {
+    const ret = defaultFor(resultType, types);
+    log.push(`${label}(${args.map(fmt).join(', ')})${resultType ? ' -> ' + fmt(ret) : ''}`);
+    return ret;
+  };
+}
+
+/** Stub for an import we know nothing about (e.g. a still-open import of a bound dependency): any function returns undefined. */
+function fallbackImport(name, log) {
+  if (name.startsWith('wasi:')) {
+    const shim = new WASIShim().getImportObject()[stripVersion(name)];
+    if (shim) return shim;
+  }
+  return new Proxy({}, {
+    get: (_, prop) => (typeof prop === 'string' ? stubFn(`${name}.${prop}`, null, {}, log) : undefined),
+  });
+}
+
 /** Transpile a component in memory and instantiate it against `imports` (see buildImports). */
-export async function instantiateComponent(componentBytes, importObject) {
-  const { files } = await generate(new Uint8Array(componentBytes), {
+export async function instantiateComponent(componentBytes, importObject, log = []) {
+  const { files, imports: needed } = await generate(new Uint8Array(componentBytes), {
     name: 'component',
     instantiation: { tag: 'async' },
     noTypescript: true,
     noNodejsCompat: true,
   });
+  for (const name of needed || []) {
+    if (!(name in importObject) && !(stripVersion(name) in importObject)) importObject[name] = importObject[stripVersion(name)] = fallbackImport(name, log);
+  }
   const byName = new Map(files);
   const jsKey = [...byName.keys()].find((k) => k.endsWith('.js'));
   const url = 'data:text/javascript;base64,' + toBase64(byName.get(jsKey));
@@ -114,16 +98,26 @@ export function findExport(inst, iface, func) {
 
 /**
  * Run one export against stub/wasi imports.
- * target: { iface, func, params: [{name,type}] }, args: strings, imports: FuncInfo[].
- * Returns { result: string|null, log: string[] }.
+ * target: { iface, func, params: [{name,type}], result }, args: strings (see parseArg), imports: FuncInfo[]
+ * (the imports to stub), types: Analysis.types.
+ * Returns { result: pretty JSON text | null, err: pretty JSON text | null, log }.
+ * `err`: an export returning `result<_, E>` reports err by throwing (jco ComponentError, `.payload` = E).
  */
-export async function runComponent(componentBytes, target, args, imports) {
+export async function runComponent(componentBytes, target, args, imports, types = {}) {
   const log = [];
-  const inst = await instantiateComponent(componentBytes, buildImports(imports || [], log));
+  const inst = await instantiateComponent(componentBytes, buildImports(imports || [], log, types), log);
   const fn = findExport(inst, target.iface, target.func);
-  const vals = (target.params || []).map((p, i) => parseArg(p.type, args[i] ?? ''));
-  const r = await fn(...vals);
-  return { result: r === undefined ? null : fmt(r), log };
+  const vals = (target.params || []).map((p, i) => parseArg(p.type, args[i] ?? '', types));
+  let r;
+  try {
+    r = await fn(...vals);
+  } catch (e) {
+    if (typeof target.result === 'string' && target.result.startsWith('result') && e && typeof e === 'object' && 'payload' in e) {
+      return { result: null, err: pretty(e.payload), log };
+    }
+    throw e;
+  }
+  return { result: r === undefined ? null : pretty(r), err: null, log };
 }
 
 /** M1 convenience: call a world-level export of an import-free component. */

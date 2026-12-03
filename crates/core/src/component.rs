@@ -2,13 +2,16 @@
 
 use crate::analysis::FuncInfo;
 use crate::error::{CompileError, Result};
-use crate::ir::{FuncDecl, Signature, Ty};
+use crate::ir::{FuncDecl, Signature};
 use crate::project::{Source, SourceKind, decode_base64};
+use crate::types::{Named, Ty, TypeDef, TypeTable};
+use std::rc::Rc;
 use wit_component::{
     ComponentEncoder, DecodedWasm, StringEncoding, WitPrinter, decode, embed_component_metadata,
 };
 use wit_parser::{
-    FunctionKind, Resolve, Type, TypeDefKind, UnresolvedPackageGroup, WorldId, WorldItem,
+    FunctionKind, Resolve, Type, TypeDefKind, TypeId, TypeOwner, UnresolvedPackageGroup, WorldId,
+    WorldItem,
 };
 
 fn wit_err(source: &str, e: impl std::fmt::Display) -> CompileError {
@@ -20,12 +23,18 @@ fn wit_err(source: &str, e: impl std::fmt::Display) -> CompileError {
 pub fn load_resolve(sources: &[Source]) -> Result<Resolve> {
     let mut resolve = Resolve::default();
     let mut groups = Vec::new();
+    let mut wasm_sources = 0;
     for s in sources {
         match &s.kind {
             SourceKind::Wasm { base64 } => {
                 let bytes = decode_base64(base64).map_err(|e| wit_err(&s.name, e))?;
                 let decoded = decode(&bytes).map_err(|e| wit_err(&s.name, e))?;
-                let (DecodedWasm::Component(r, _) | DecodedWasm::WitPackage(r, _)) = decoded;
+                let (DecodedWasm::Component(mut r, _) | DecodedWasm::WitPackage(mut r, _)) =
+                    decoded;
+                if wasm_sources > 0 {
+                    rename_synthetic_package(&mut r, wasm_sources);
+                }
+                wasm_sources += 1;
                 resolve.merge(r).map_err(|e| wit_err(&s.name, e))?;
             }
             SourceKind::Wit { text } => {
@@ -44,9 +53,52 @@ pub fn load_resolve(sources: &[Source]) -> Result<Resolve> {
     Ok(resolve)
 }
 
-/// All named worlds as `(qualified id, id)`.
+/// Decoding a component synthesizes the package `root:component` holding its world. Gives
+/// it a unique name so several components can be merged into one `Resolve`.
+fn rename_synthetic_package(resolve: &mut Resolve, n: usize) {
+    let old: Vec<_> = resolve
+        .package_names
+        .keys()
+        .filter(|k| k.namespace == "root" && k.name == "component")
+        .cloned()
+        .collect();
+    for key in old {
+        let id = resolve.package_names.shift_remove(&key).unwrap();
+        let mut new = key;
+        new.name = format!("component-{n}");
+        resolve.packages[id].name = new.clone();
+        resolve.package_names.insert(new, id);
+    }
+}
+
+/// Names of the interfaces exported by a component given as base64 (empty if it is no
+/// component or cannot be decoded).
+pub fn wasm_exports(base64: &str) -> Vec<String> {
+    let Ok(bytes) = decode_base64(base64) else {
+        return Vec::new();
+    };
+    wasm_exports_bytes(&bytes)
+}
+
+pub fn wasm_exports_bytes(bytes: &[u8]) -> Vec<String> {
+    if !wasmparser::Parser::is_component(bytes) {
+        return Vec::new();
+    }
+    let Ok(DecodedWasm::Component(resolve, world)) = decode(bytes) else {
+        return Vec::new();
+    };
+    resolve.worlds[world]
+        .exports
+        .iter()
+        .filter(|(_, item)| matches!(item, WorldItem::Interface { .. }))
+        .map(|(key, _)| resolve.name_world_key(key))
+        .collect()
+}
+
+/// All named worlds as `(qualified id, id)`. The worlds that decoding a component source
+/// synthesizes (package `root:component*`) are left out unless there is nothing else.
 pub fn worlds(resolve: &Resolve) -> Vec<(String, WorldId)> {
-    resolve
+    let all: Vec<(String, WorldId, bool)> = resolve
         .worlds
         .iter()
         .filter_map(|(id, w)| {
@@ -55,8 +107,14 @@ pub fn worlds(resolve: &Resolve) -> Vec<(String, WorldId)> {
             if let Some(v) = &pkg.name.version {
                 name.push_str(&format!("@{v}"));
             }
-            Some((name, id))
+            let synthetic = pkg.name.namespace == "root" && pkg.name.name.starts_with("component");
+            Some((name, id, synthetic))
         })
+        .collect();
+    let keep_synthetic = all.iter().all(|(_, _, synthetic)| *synthetic);
+    all.into_iter()
+        .filter(|(_, _, synthetic)| keep_synthetic || !synthetic)
+        .map(|(n, id, _)| (n, id))
         .collect()
 }
 
@@ -87,6 +145,8 @@ pub struct World<'a> {
     /// Display info, parallel to `exports` / `imports`.
     pub export_info: Vec<FuncInfo>,
     pub import_info: Vec<FuncInfo>,
+    /// Named types reachable from the world.
+    pub types: TypeTable,
 }
 
 impl<'a> World<'a> {
@@ -98,32 +158,45 @@ impl<'a> World<'a> {
             imports: Vec::new(),
             export_info: Vec::new(),
             import_info: Vec::new(),
+            types: TypeTable::default(),
+        };
+        let mut conv = Converter {
+            resolve,
+            table: TypeTable::default(),
         };
         let world = &resolve.worlds[id];
         for (is_export, items) in [(true, &world.exports), (false, &world.imports)] {
             for (key, item) in items {
                 let iface_name = resolve.name_world_key(key);
                 match item {
-                    WorldItem::Function(f) => w.add(is_export, None, f)?,
+                    WorldItem::Function(f) => w.add(&mut conv, is_export, None, f)?,
                     WorldItem::Interface { id, .. } => {
                         for f in resolve.interfaces[*id].functions.values() {
-                            w.add(is_export, Some(&iface_name), f)?;
+                            w.add(&mut conv, is_export, Some(&iface_name), f)?;
+                        }
+                        // Also the types the interface defines (unsupported ones are skipped).
+                        for t in resolve.interfaces[*id].types.values() {
+                            let _ = conv.convert(&Type::Id(*t));
                         }
                     }
-                    WorldItem::Type { .. } => {}
+                    WorldItem::Type { id, .. } => {
+                        let _ = conv.convert(&Type::Id(*id));
+                    }
                 }
             }
         }
+        w.types = conv.table;
         Ok(w)
     }
 
     fn add(
         &mut self,
+        conv: &mut Converter,
         is_export: bool,
         iface: Option<&str>,
         f: &wit_parser::Function,
     ) -> Result<()> {
-        let (decl, info) = describe(self.resolve, iface, f)?;
+        let (decl, info) = describe(conv, iface, f)?;
         if is_export {
             self.exports.push(decl);
             self.export_info.push(info);
@@ -132,6 +205,21 @@ impl<'a> World<'a> {
             self.import_info.push(info);
         }
         Ok(())
+    }
+
+    /// Every distinct parameter and result type of the world's supported functions.
+    pub fn signature_types(&self) -> Vec<Ty> {
+        let mut out: Vec<Ty> = Vec::new();
+        for d in self.exports.iter().chain(&self.imports) {
+            if let Ok(sig) = &d.sig {
+                for t in sig.params.iter().map(|(_, t)| t).chain(&sig.result) {
+                    if !out.contains(t) {
+                        out.push(t.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Embeds the world's metadata into `core` and turns it into a component.
@@ -161,51 +249,185 @@ fn type_text(resolve: &Resolve, ty: &Type) -> Result<String> {
     Ok(String::from(p.output))
 }
 
-/// The primitive a type stands for (following aliases), if it is one we support.
-fn primitive(resolve: &Resolve, t: &Type) -> Option<Ty> {
-    Some(match t {
-        Type::Bool => Ty::Bool,
-        Type::S32 => Ty::S32,
-        Type::S64 => Ty::S64,
-        Type::U32 => Ty::U32,
-        Type::U64 => Ty::U64,
-        Type::F32 => Ty::F32,
-        Type::F64 => Ty::F64,
-        Type::Id(id) => match &resolve.types[*id].kind {
-            TypeDefKind::Type(inner) => return primitive(resolve, inner),
-            _ => return None,
-        },
-        _ => return None,
-    })
+/// Converts `wit_parser` types to [`Ty`], collecting the named types on the way.
+struct Converter<'a> {
+    resolve: &'a Resolve,
+    table: TypeTable,
+}
+
+impl Converter<'_> {
+    fn convert(&mut self, t: &Type) -> std::result::Result<Ty, String> {
+        Ok(match t {
+            Type::Bool => Ty::Bool,
+            Type::S8 => Ty::S8,
+            Type::U8 => Ty::U8,
+            Type::S16 => Ty::S16,
+            Type::U16 => Ty::U16,
+            Type::S32 => Ty::S32,
+            Type::U32 => Ty::U32,
+            Type::S64 => Ty::S64,
+            Type::U64 => Ty::U64,
+            Type::F32 => Ty::F32,
+            Type::F64 => Ty::F64,
+            Type::Char => Ty::Char,
+            Type::String => Ty::String,
+            Type::ErrorContext => return Err("`error-context` is not supported".into()),
+            Type::Id(id) => self.convert_id(*id)?,
+        })
+    }
+
+    fn opt(&mut self, t: &Option<Type>) -> std::result::Result<Option<Rc<Ty>>, String> {
+        t.as_ref().map(|t| self.convert(t).map(Rc::new)).transpose()
+    }
+
+    fn named(&mut self, id: TypeId, def: TypeDef) -> Ty {
+        let resolve = self.resolve;
+        let td = &resolve.types[id];
+        let name = td.name.clone().unwrap_or_default();
+        let key = match &td.owner {
+            TypeOwner::Interface(i) => {
+                let iface = &resolve.interfaces[*i];
+                let prefix = resolve
+                    .id_of(*i)
+                    .or_else(|| iface.name.clone())
+                    .unwrap_or_else(|| "anonymous".to_owned());
+                format!("{prefix}#{name}")
+            }
+            _ => name.clone(),
+        };
+        let named = self
+            .table
+            .named
+            .entry(key.clone())
+            .or_insert_with(|| {
+                Rc::new(Named {
+                    key,
+                    name,
+                    docs: td.docs.contents.clone().unwrap_or_default(),
+                    def,
+                })
+            })
+            .clone();
+        Ty::Named(named)
+    }
+
+    fn convert_id(&mut self, id: TypeId) -> std::result::Result<Ty, String> {
+        let resolve = self.resolve;
+        let td = &resolve.types[id];
+        Ok(match &td.kind {
+            TypeDefKind::Record(r) => {
+                let fields = r
+                    .fields
+                    .iter()
+                    .map(|f| Ok((f.name.clone(), self.convert(&f.ty)?)))
+                    .collect::<std::result::Result<Vec<_>, String>>()?;
+                self.named(id, TypeDef::Record(fields))
+            }
+            TypeDefKind::Variant(v) => {
+                let cases = v
+                    .cases
+                    .iter()
+                    .map(|c| {
+                        let t = c.ty.as_ref().map(|t| self.convert(t)).transpose()?;
+                        Ok((c.name.clone(), t))
+                    })
+                    .collect::<std::result::Result<Vec<_>, String>>()?;
+                self.named(id, TypeDef::Variant(cases))
+            }
+            TypeDefKind::Enum(e) => {
+                let cases = e.cases.iter().map(|c| c.name.clone()).collect();
+                self.named(id, TypeDef::Enum(cases))
+            }
+            TypeDefKind::Flags(f) => {
+                if f.flags.len() > 32 {
+                    return Err("flags with more than 32 members are not supported".into());
+                }
+                let flags = f.flags.iter().map(|c| c.name.clone()).collect();
+                self.named(id, TypeDef::Flags(flags))
+            }
+            TypeDefKind::Tuple(t) => Ty::Tuple(
+                t.types
+                    .iter()
+                    .map(|t| self.convert(t))
+                    .collect::<std::result::Result<_, _>>()?,
+            ),
+            TypeDefKind::Option(t) => Ty::Option(Rc::new(self.convert(t)?)),
+            TypeDefKind::Result(r) => Ty::Result(self.opt(&r.ok)?, self.opt(&r.err)?),
+            TypeDefKind::List(t) => Ty::List(Rc::new(self.convert(t)?)),
+            TypeDefKind::Type(t) => self.convert(t)?,
+            TypeDefKind::Resource | TypeDefKind::Handle(_) => {
+                return Err("resources and handles are not supported yet".into());
+            }
+            TypeDefKind::Future(_) | TypeDefKind::Stream(_) => {
+                return Err("`future` and `stream` are not supported yet".into());
+            }
+            TypeDefKind::Map(..) => return Err("`map` is not supported yet".into()),
+            TypeDefKind::FixedLengthList(..) => {
+                return Err("fixed-length lists are not supported yet".into());
+            }
+            TypeDefKind::Unknown => return Err("unknown type".into()),
+        })
+    }
 }
 
 fn describe(
-    resolve: &Resolve,
+    conv: &mut Converter,
     iface: Option<&str>,
     f: &wit_parser::Function,
 ) -> Result<(FuncDecl, FuncInfo)> {
+    let resolve = conv.resolve;
     let result = f.result.as_ref();
-    let tys: Vec<&Type> = f.params.iter().map(|p| &p.ty).chain(result).collect();
 
-    let sig = match f.kind {
-        FunctionKind::Freestanding => tys
-            .iter()
-            .find(|t| primitive(resolve, t).is_none())
-            .map_or(Ok(()), |t| {
-                Err(format!(
-                    "type `{}` not supported yet",
-                    type_text(resolve, t).unwrap_or_default()
-                ))
-            })
-            .map(|()| Signature {
-                params: f
-                    .params
-                    .iter()
-                    .map(|p| (p.name.clone(), primitive(resolve, &p.ty).unwrap()))
-                    .collect(),
-                result: result.map(|t| primitive(resolve, t).unwrap()),
-            }),
-        FunctionKind::AsyncFreestanding => Err("async functions not supported yet".to_owned()),
+    // Converts a type or explains why it is unsupported.
+    let mut convert = |t: &Type| -> std::result::Result<Ty, String> {
+        conv.convert(t).map_err(|why| {
+            format!(
+                "type `{}` not supported yet: {why}",
+                type_text(resolve, t).unwrap_or_default()
+            )
+        })
+    };
+    let mut params_info = Vec::new();
+    let mut converted = Vec::new();
+    let mut failure = None;
+    for p in &f.params {
+        let text = match convert(&p.ty) {
+            Ok(ty) => {
+                converted.push((p.name.clone(), ty.clone()));
+                ty.key()
+            }
+            Err(e) => {
+                failure.get_or_insert(e);
+                type_text(resolve, &p.ty)?
+            }
+        };
+        params_info.push(crate::analysis::ParamInfo {
+            name: p.name.clone(),
+            ty: text,
+        });
+    }
+    let mut result_ty = None;
+    let result_info = match result {
+        None => None,
+        Some(t) => Some(match convert(t) {
+            Ok(ty) => {
+                result_ty = Some(ty.clone());
+                ty.key()
+            }
+            Err(e) => {
+                failure.get_or_insert(e);
+                type_text(resolve, t)?
+            }
+        }),
+    };
+
+    let sig = match (&f.kind, failure) {
+        (FunctionKind::Freestanding, None) => Ok(Signature {
+            params: converted,
+            result: result_ty,
+        }),
+        (FunctionKind::Freestanding, Some(e)) => Err(e),
+        (FunctionKind::AsyncFreestanding, _) => Err("async functions not supported yet".to_owned()),
         _ => Err("resource methods not supported yet".to_owned()),
     };
 
@@ -218,20 +440,109 @@ fn describe(
         key: decl.key(),
         iface: decl.iface.clone(),
         func: decl.name.clone(),
-        params: f
-            .params
-            .iter()
-            .map(|p| {
-                Ok(crate::analysis::ParamInfo {
-                    name: p.name.clone(),
-                    ty: type_text(resolve, &p.ty)?,
-                })
-            })
-            .collect::<Result<_>>()?,
-        result: result.map(|t| type_text(resolve, t)).transpose()?,
+        params: params_info,
+        result: result_info,
         docs: f.docs.contents.clone().unwrap_or_default(),
         supported: decl.sig.is_ok(),
         unsupported_reason: decl.sig.as_ref().err().cloned(),
     };
     Ok((decl, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{CoreSig, canon_sig};
+    use wasm_encoder::ValType;
+    use wit_parser::abi::{AbiVariant, WasmType};
+    use wit_parser::{SizeAlign, WorldItem};
+
+    const WIT: &str = "package a:b;
+interface t {
+  record point { x: s32, y: s32 }
+  record mixed { a: u8, b: u64, c: string, d: f32, e: list<u16>, f: option<point> }
+  variant shape { circle(f64), rect(point), named(string), unit, big(tuple<u8, u8, u8>), wide(s64), f(f32) }
+  variant narrow { a(u8), b(f32), c(char) }
+  enum color { red, green, blue }
+  flags perms { read, write, exec }
+  flags many { a, b, c, d, e, f, g, h, i }
+}
+world w {
+  use t.{point, mixed, shape, narrow, color, perms, many};
+  export f1: func(a: mixed, b: shape, c: narrow) -> result<mixed, string>;
+  export f2: func(a: u8, b: s16, c: f32, d: char, e: bool) -> tuple<u8, u64>;
+  export f3: func(a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, a6: u32, a7: u32, a8: u32, a9: u32, a10: u32, a11: u32, a12: u32, a13: u32, a14: u32, a15: u32, a16: u32) -> string;
+  export f4: func(a: list<shape>, b: option<narrow>) -> list<mixed>;
+  export f5: func(a: color, b: perms, c: many) -> result<_, color>;
+  export f6: func(a: result<u64, f32>, b: result<f32, u64>, c: result) -> option<result<shape, narrow>>;
+  export f7: func(a: string, b: string, c: string, d: string, e: string, f: string, g: string, h: string, i: string) -> point;
+  export f8: func() -> narrow;
+  export f9: func(p: tuple<string, u32, list<u8>>) -> tuple<string, u32>;
+}";
+
+    fn wt(t: WasmType) -> ValType {
+        match t {
+            WasmType::I32 | WasmType::Pointer | WasmType::Length => ValType::I32,
+            WasmType::I64 | WasmType::PointerOrI64 => ValType::I64,
+            WasmType::F32 => ValType::F32,
+            WasmType::F64 => ValType::F64,
+        }
+    }
+
+    /// Our canonical ABI computations agree with `wit-parser`'s.
+    #[test]
+    fn abi_matches_wit_parser() {
+        let resolve = load_resolve(&[Source::wit("w.wit", WIT)]).unwrap();
+        let (_, id) = &worlds(&resolve)[0];
+        let world = World::new(&resolve, *id).unwrap();
+        let mut sa = SizeAlign::default();
+        sa.fill(&resolve).unwrap();
+        let mut checked = 0;
+        for (_, item) in &resolve.worlds[*id].exports {
+            let WorldItem::Function(f) = item else {
+                continue;
+            };
+            let decl = world.exports.iter().find(|d| d.name == f.name).unwrap();
+            let sig = decl.sig.as_ref().unwrap();
+            let params: Vec<_> = sig.params.iter().map(|(_, t)| t.clone()).collect();
+            for (import, variant) in [
+                (true, AbiVariant::GuestImport),
+                (false, AbiVariant::GuestExport),
+            ] {
+                let ours: CoreSig = canon_sig(&params, sig.result.as_ref(), import);
+                let theirs = resolve.wasm_signature(variant, f);
+                let t_params: Vec<_> = theirs.params.iter().map(|t| wt(*t)).collect();
+                let t_results: Vec<_> = theirs.results.iter().map(|t| wt(*t)).collect();
+                assert_eq!(ours.params, t_params, "{} params", f.name);
+                assert_eq!(ours.results, t_results, "{} results", f.name);
+                assert_eq!(ours.indirect_params, theirs.indirect_params, "{}", f.name);
+                assert_eq!(ours.retptr, theirs.retptr, "{}", f.name);
+                checked += 1;
+            }
+            // sizes and alignments of every parameter and result
+            for (p, (_, ty)) in f.params.iter().zip(&sig.params) {
+                assert_eq!(
+                    ty.size_align(),
+                    (
+                        sa.size(&p.ty).size_wasm32() as u32,
+                        sa.align(&p.ty).align_wasm32() as u32
+                    ),
+                    "{} {ty}",
+                    f.name
+                );
+            }
+            if let (Some(t), Some(ty)) = (&f.result, &sig.result) {
+                assert_eq!(
+                    ty.size_align(),
+                    (
+                        sa.size(t).size_wasm32() as u32,
+                        sa.align(t).align_wasm32() as u32
+                    ),
+                    "{} {ty}",
+                    f.name
+                );
+            }
+        }
+        assert_eq!(checked, 18);
+    }
 }
