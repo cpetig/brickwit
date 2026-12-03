@@ -11,6 +11,8 @@ a real `.wasm` component, without running a compiler toolchain in the
 browser. It can run the component in the page via
 [jco](https://github.com/bytecodealliance/jco) or download it.
 
+![brickwit: an exported function matching on a WIT variant, built and run in the browser](docs/screenshot.png)
+
 > Status: early development. Done: M1 (block-to-component pipeline), M2
 > (WIT-driven toolbox, imports, multiple exports) and M3 (all WIT value types
 > except resources and async, plus composition with uploaded components). In
