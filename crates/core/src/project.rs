@@ -1,6 +1,7 @@
 //! The project model: the saved project file and the input of [`crate::analyze`] and
 //! [`crate::compile_project`].
 
+use crate::notebook::Notebook;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +23,9 @@ pub struct Project {
     /// export implements it (see [`crate::compose_project`]).
     #[serde(default)]
     pub bindings: BTreeMap<String, String>,
+    /// The test notebook (see [`crate::notebook`]). Omitted from the file while empty.
+    #[serde(default, skip_serializing_if = "Notebook::is_empty")]
+    pub notebook: Notebook,
 }
 
 fn default_version() -> u32 {
@@ -36,6 +40,7 @@ impl Default for Project {
             world: String::new(),
             workspaces: BTreeMap::new(),
             bindings: BTreeMap::new(),
+            notebook: Notebook::default(),
         }
     }
 }

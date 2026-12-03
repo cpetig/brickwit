@@ -33,6 +33,41 @@ pub fn build(project: &Project, bindings: &Bindings) -> Result<Vec<u8>, Failure>
     Ok(brickwit_core::compose_project(&project)?)
 }
 
+/// What the notebook needs to know about a code cell (`brickwit_core::analyze_cell`).
+#[derive(Clone, Default)]
+pub struct CellInfo {
+    pub result_type: String,
+    pub refs: Vec<String>,
+    pub wit: String,
+    pub toolbox: serde_json::Value,
+}
+
+/// Analyze a code cell of `project.notebook` (result type, referenced cells, toolbox).
+pub fn analyze_cell(project: &Project, cell_id: &str) -> Result<CellInfo, Failure> {
+    let a = brickwit_core::analyze_cell(project, cell_id)?;
+    Ok(CellInfo {
+        result_type: a.result_type,
+        refs: a.refs,
+        wit: a.wit,
+        toolbox: a.toolbox,
+    })
+}
+
+/// Compile a code cell into its cell component.
+pub fn compile_cell(project: &Project, cell_id: &str) -> Result<Vec<u8>, Failure> {
+    Ok(brickwit_core::compile_cell(project, cell_id)?)
+}
+
+/// FNV-1a hash of `s` as hex (fingerprints of designed builds and cells; not cryptographic).
+pub fn fingerprint(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
 /// The analysis as JSON for the JS side (blocks are shaped from `imports`, `types`, `variable_types`) and for
 /// the bindings UI (`bindable`).
 pub fn analysis_json(a: &Analysis) -> serde_json::Value {

@@ -10,7 +10,7 @@ export function defaultFor(ty, types) {
   return ty ? defaultValue(ty, types, true) : undefined;
 }
 
-function stripVersion(iface) {
+export function stripVersion(iface) {
   const i = iface.lastIndexOf('@');
   return i < 0 ? iface : iface.slice(0, i);
 }
@@ -68,12 +68,14 @@ function fallbackImport(name, log) {
 
 /** Transpile a component in memory and instantiate it against `imports` (see buildImports). */
 export async function instantiateComponent(componentBytes, importObject, log = []) {
+  // `importObject` may be a function (neededImportNames) -> import object (used by notebook cells).
   const { files, imports: needed } = await generate(new Uint8Array(componentBytes), {
     name: 'component',
     instantiation: { tag: 'async' },
     noTypescript: true,
     noNodejsCompat: true,
   });
+  if (typeof importObject === 'function') importObject = importObject(needed || []);
   for (const name of needed || []) {
     if (!(name in importObject) && !(stripVersion(name) in importObject)) importObject[name] = importObject[stripVersion(name)] = fallbackImport(name, log);
   }

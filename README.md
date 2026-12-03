@@ -13,10 +13,17 @@ browser. It can run the component in the page via
 
 ![brickwit: an exported function matching on a WIT variant, built and run in the browser](docs/screenshot.png)
 
+The **Test** view is a notebook. It mixes Markdown and Blockly code cells
+that call the designed component's exports, use earlier cells' results and
+check `assert`s. Results are shown according to their type: charts, tables,
+variant badges or JSON trees.
+
+![brickwit Test view: a notebook cell returning a list, drawn as a bar chart and a table](docs/screenshot-notebook.png)
+
 > Status: early development. Done: M1 (block-to-component pipeline), M2
-> (WIT-driven toolbox, imports, multiple exports) and M3 (all WIT value types
-> except resources and async, plus composition with uploaded components). In
-> progress: M4 (notebook-style test view).
+> (WIT-driven toolbox, imports, multiple exports), M3 (all WIT value types
+> except resources and async, plus composition with uploaded components) and
+> M4 (notebook-style Test view). Next: debugging, resources, WASI p3/async.
 > See [DESIGN.md](DESIGN.md).
 
 ## How it works

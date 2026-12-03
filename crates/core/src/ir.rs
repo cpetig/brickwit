@@ -96,6 +96,8 @@ pub enum StmtKind {
     },
     /// A call evaluated for its effects (only result-less calls so far).
     Expr(Call),
+    /// Traps (`unreachable`); used after a failed notebook assertion was reported.
+    Trap,
     /// Runs the bodies of the listed cases (others do nothing). `value` is an enum,
     /// variant, option or result; `binding` receives the case payload.
     Match {

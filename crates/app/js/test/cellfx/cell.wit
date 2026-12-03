@@ -1,0 +1,13 @@
+package dep:math@1.2.0;
+
+interface stats {
+  mean-of: func(a: f64, b: f64) -> f64;
+}
+
+world cell {
+  import stats;
+  import calc: func(a: s32, b: s32) -> s32;
+  import cell-prev: func() -> s32;
+  import assert-failed: func(msg: string);
+  export run: func() -> s32;
+}

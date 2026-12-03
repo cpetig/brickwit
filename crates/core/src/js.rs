@@ -1,8 +1,8 @@
 //! JavaScript entry point (feature `wasm-bindgen`).
 
 use crate::{
-    CompileError, Project, analyze, blockly::Workspace, compile_project, compile_workspaces,
-    compose_project,
+    CompileError, Project, analyze, analyze_cell, blockly::Workspace, compile_cell,
+    compile_project, compile_workspaces, compose_project,
 };
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -51,6 +51,27 @@ pub fn compile_project_js(project_json: &str) -> Result<Vec<u8>, JsValue> {
 pub fn compose_project_js(project_json: &str) -> Result<Vec<u8>, JsValue> {
     parse_project(project_json)
         .and_then(|p| compose_project(&p))
+        .map_err(error_to_js)
+}
+
+/// Analyzes a code cell of a project (JSON string, see [`Project`]); returns the
+/// `CellAnalysis` as a JSON string. Errors are thrown like in [`compile_js`].
+#[wasm_bindgen]
+pub fn analyze_cell_js(project_json: &str, cell_id: &str) -> Result<String, JsValue> {
+    let run = || {
+        let analysis = analyze_cell(&parse_project(project_json)?, cell_id)?;
+        serde_json::to_string(&analysis)
+            .map_err(|e| CompileError::new(format!("cannot serialize analysis: {e}")))
+    };
+    run().map_err(error_to_js)
+}
+
+/// Compiles a code cell of a project into a cell component (see
+/// [`compile_cell`]). Errors are thrown like in [`compile_js`].
+#[wasm_bindgen]
+pub fn compile_cell_js(project_json: &str, cell_id: &str) -> Result<Vec<u8>, JsValue> {
+    parse_project(project_json)
+        .and_then(|p| compile_cell(&p, cell_id))
         .map_err(error_to_js)
 }
 

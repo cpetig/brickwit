@@ -59,6 +59,7 @@ pub fn check_workspace(
         imports,
         vars,
         types,
+        cell: None,
     };
     let body = checker.stmts(hat.input("BODY"))?;
     if sig.result.is_some() && !always_returns(&body) {
@@ -70,6 +71,78 @@ pub fn check_workspace(
     Ok(Function {
         key: name.to_owned(),
         sig: sig.clone(),
+        locals,
+        body,
+    })
+}
+
+/// What a notebook cell may call besides the world's functions.
+pub struct CellEnv {
+    /// Earlier cells by name: index of the `cell-<name>` import and the cell's result type.
+    pub refs: HashMap<String, (usize, Ty)>,
+    /// Index of the `assert-failed` import.
+    pub assert_failed: usize,
+}
+
+/// Checks one notebook cell (workspace with a `cm_cell` block) and lowers it to the IR
+/// function `run`. The result type is inferred from the `VALUE` input (synthesis mode:
+/// literals default as usual); without a `VALUE` the function returns nothing.
+/// `imports` are the functions the cell may call (as indexed by `Call::import`).
+pub fn check_cell(
+    ws: &Workspace,
+    imports: &[FuncDecl],
+    types: &TypeTable,
+    env: &CellEnv,
+) -> Result<Function> {
+    let mut hats = ws.blocks.blocks.iter().filter(|b| b.ty == "cm_cell");
+    let hat = hats
+        .next()
+        .ok_or_else(|| CompileError::new("workspace has no cm_cell block"))?;
+    if let Some(extra) = hats.next() {
+        return Err(CompileError::at(
+            &extra.id,
+            "only one cm_cell block is allowed per workspace",
+        ));
+    }
+    let mut locals = Vec::new();
+    let mut vars = HashMap::new();
+    for v in &ws.variables {
+        let ty = types.parse(&v.ty).map_err(|e| {
+            CompileError::new(format!(
+                "variable '{}' has unsupported type '{}': {e}",
+                v.name, v.ty
+            ))
+        })?;
+        vars.insert(v.id.as_str(), (LocalId(locals.len() as u32), ty.clone()));
+        locals.push(ty);
+    }
+    let sig = Signature {
+        params: Vec::new(),
+        result: None,
+    };
+    let checker = Checker {
+        sig: &sig,
+        imports,
+        vars,
+        types,
+        cell: Some(env),
+    };
+    let mut body = checker.stmts(hat.input("BODY"))?;
+    let mut result = None;
+    if let Some(v) = hat.input("VALUE") {
+        let e = checker.expr(v, None)?;
+        result = Some(e.ty.clone());
+        body.push(Stmt {
+            block_id: v.id.clone(),
+            kind: StmtKind::Return(Some(e)),
+        });
+    }
+    Ok(Function {
+        key: "run".to_owned(),
+        sig: Signature {
+            params: Vec::new(),
+            result,
+        },
         locals,
         body,
     })
@@ -93,6 +166,8 @@ struct Checker<'a> {
     imports: &'a [FuncDecl],
     vars: HashMap<&'a str, (LocalId, Ty)>,
     types: &'a TypeTable,
+    /// Set when checking a notebook cell.
+    cell: Option<&'a CellEnv>,
 }
 
 /// A literal as written in the workspace, before it has a type.
@@ -177,6 +252,18 @@ impl<'a> Checker<'a> {
 
     fn stmt(&self, b: &Block) -> Result<Stmt> {
         let kind = match b.ty.as_str() {
+            "cm_return" if self.cell.is_some() => {
+                return Err(CompileError::at(
+                    &b.id,
+                    "return is not available in a cell; give the cell a result value instead",
+                ));
+            }
+            "cm_assert" => {
+                let env = self.cell.ok_or_else(|| {
+                    CompileError::at(&b.id, "assertions are only available in notebook cells")
+                })?;
+                self.assert(b, env)?
+            }
             "cm_return" => match (&self.sig.result, b.input("VALUE")) {
                 (Some(ty), Some(v)) => StmtKind::Return(Some(self.typed_expr(v, ty)?)),
                 (Some(_), None) => {
@@ -232,6 +319,29 @@ impl<'a> Checker<'a> {
         Ok(Stmt {
             block_id: b.id.clone(),
             kind,
+        })
+    }
+
+    /// `cm_assert`: `if !COND { assert-failed(MSG); trap }`.
+    fn assert(&self, b: &Block, env: &CellEnv) -> Result<StmtKind> {
+        let cond = self.typed_expr(require(b, "COND")?, &Ty::Bool)?;
+        let msg = b.field_str("MSG").unwrap_or_default();
+        let at = |kind| Stmt {
+            block_id: b.id.clone(),
+            kind,
+        };
+        let report = Call {
+            import: env.assert_failed,
+            args: vec![Expr {
+                block_id: b.id.clone(),
+                ty: Ty::String,
+                kind: ExprKind::Str(msg.to_owned()),
+            }],
+        };
+        Ok(StmtKind::If {
+            cond: not(&b.id, cond),
+            then: vec![at(StmtKind::Expr(report)), at(StmtKind::Trap)],
+            otherwise: Vec::new(),
         })
     }
 
@@ -473,6 +583,24 @@ impl<'a> Checker<'a> {
                     other => return Err(unknown_op(b, other)),
                 };
                 (Ty::Bool, ExprKind::Const(Const::I32(v)))
+            }
+            "cm_cell_ref" => {
+                let name = b
+                    .extra_state
+                    .get("cell")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CompileError::at(&b.id, "cell reference names no cell"))?;
+                let (import, ty) = self
+                    .cell
+                    .and_then(|env| env.refs.get(name))
+                    .ok_or_else(|| CompileError::at(&b.id, format!("unknown cell '{name}'")))?;
+                (
+                    ty.clone(),
+                    ExprKind::Call(Call {
+                        import: *import,
+                        args: Vec::new(),
+                    }),
+                )
             }
             "cm_param" => {
                 let name = require_field(b, "NAME")?;

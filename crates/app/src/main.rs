@@ -1,8 +1,9 @@
 mod compile;
 mod js;
+mod notebook;
 mod project;
 
-use brickwit_core::{Analysis, FuncInfo, Project, Source, SourceKind};
+use brickwit_core::{Analysis, Cell, FuncInfo, Notebook, Project, Source, SourceKind};
 use compile::Bindings;
 use leptos::{mount::mount_to_body, prelude::*, task::spawn_local};
 use serde_json::Value;
@@ -45,6 +46,23 @@ struct Ctx {
     error: RwSignal<Option<String>>,
     wasm: RwSignal<Option<Vec<u8>>>,
     busy: RwSignal<bool>,
+    /// Design | Test.
+    test_view: RwSignal<bool>,
+    /// Notebook cells (the workspace JSON of an injected cell is synced in on change / before runs).
+    nb: RwSignal<Vec<Cell>>,
+    /// Bumped on every notebook change (stale markers depend on it).
+    nb_rev: RwSignal<u64>,
+    /// Bumped on every change of the designed project (sources, world, workspaces, bindings).
+    design_rev: RwSignal<u64>,
+    cell_info: RwSignal<BTreeMap<String, notebook::CellView>>,
+    collapsed: RwSignal<std::collections::BTreeSet<String>>,
+    nb_busy: RwSignal<bool>,
+    nb_error: RwSignal<Option<String>>,
+    /// Fingerprint of the designed project the instantiated designed component was built from.
+    built_fp: StoredValue<Option<String>>,
+    /// (design_rev, fingerprint) cache.
+    fp_cache: StoredValue<(u64, String)>,
+    toolboxes: StoredValue<BTreeMap<String, String>>,
 }
 
 impl Ctx {
@@ -67,6 +85,17 @@ impl Ctx {
             error: RwSignal::new(None),
             wasm: RwSignal::new(None),
             busy: RwSignal::new(false),
+            test_view: RwSignal::new(false),
+            nb: RwSignal::new(vec![]),
+            nb_rev: RwSignal::new(0),
+            design_rev: RwSignal::new(0),
+            cell_info: RwSignal::new(BTreeMap::new()),
+            collapsed: RwSignal::new(Default::default()),
+            nb_busy: RwSignal::new(false),
+            nb_error: RwSignal::new(None),
+            built_fp: StoredValue::new(None),
+            fp_cache: StoredValue::new((u64::MAX, String::new())),
+            toolboxes: StoredValue::new(BTreeMap::new()),
         }
     }
 
@@ -77,6 +106,9 @@ impl Ctx {
             world: self.world.get_untracked(),
             workspaces: self.workspaces.get_value(),
             bindings: self.bindings.get_untracked(),
+            notebook: Notebook {
+                cells: self.nb.get_untracked(),
+            },
         }
     }
 
@@ -88,6 +120,7 @@ impl Ctx {
         self.world.set(p.world);
         self.workspaces.set_value(p.workspaces);
         self.tab.set(None);
+        self.load_notebook(p.notebook.cells);
         self.refresh();
     }
 
@@ -125,7 +158,9 @@ impl Ctx {
                 self.bindings.update(|b| {
                     b.retain(|iface, src| {
                         srcs.iter().any(|s| &s.name == src)
-                            && a.imports.iter().any(|f| f.iface.as_deref() == Some(iface.as_str()))
+                            && a.imports
+                                .iter()
+                                .any(|f| f.iface.as_deref() == Some(iface.as_str()))
                     })
                 });
                 self.analysis_json.set(aj);
@@ -149,6 +184,10 @@ impl Ctx {
                 self.show(next);
             }
             Err(e) => self.analysis_error.set(Some(e.message)),
+        }
+        self.design_rev.update(|r| *r += 1);
+        if self.test_view.get_untracked() {
+            self.refresh_notebook();
         }
         self.autosave();
     }
@@ -193,15 +232,27 @@ impl Ctx {
     fn set_run_key(&self, key: String) {
         let defaults = self
             .export_info(&key)
-            .map(|e| {
-                e.params
-                    .iter()
-                    .map(|p| default_arg(&p.ty))
-                    .collect()
-            })
+            .map(|e| e.params.iter().map(|p| default_arg(&p.ty)).collect())
             .unwrap_or_default();
         self.run_key.set(key);
         self.run_args.set(defaults);
+    }
+
+    /// FuncInfo JSON of the imports that are not bound to a wasm source (bound ones are satisfied by composition).
+    fn stub_imports_json(&self) -> String {
+        let bound = self.bindings.get_untracked();
+        self.analysis
+            .with_untracked(|a| {
+                a.as_ref().map(|a| {
+                    let open: Vec<&FuncInfo> = a
+                        .imports
+                        .iter()
+                        .filter(|f| !f.iface.as_ref().is_some_and(|i| bound.contains_key(i)))
+                        .collect();
+                    serde_json::to_string(&open).unwrap_or_default()
+                })
+            })
+            .unwrap_or_else(|| "[]".into())
     }
 
     fn run(&self) {
@@ -238,21 +289,7 @@ impl Ctx {
             }
         };
         ctx.wasm.set(Some(bytes.clone()));
-        // Stub only the imports that are not bound to a wasm source (bound ones are satisfied by composition).
-        let bound = ctx.bindings.get_untracked();
-        let imports = ctx
-            .analysis
-            .with_untracked(|a| {
-                a.as_ref().map(|a| {
-                    let open: Vec<&FuncInfo> = a
-                        .imports
-                        .iter()
-                        .filter(|f| !f.iface.as_ref().is_some_and(|i| bound.contains_key(i)))
-                        .collect();
-                    serde_json::to_string(&open).unwrap_or_default()
-                })
-            })
-            .unwrap_or_else(|| "[]".into());
+        let imports = ctx.stub_imports_json();
         let target = serde_json::to_string(&info).unwrap_or_default();
         let args = serde_json::to_string(&ctx.run_args.get_untracked()).unwrap_or_default();
         ctx.busy.set(true);
@@ -309,6 +346,7 @@ impl Ctx {
 #[component]
 fn App() -> impl IntoView {
     let ctx = Ctx::new();
+    provide_context(ctx);
     let started = std::cell::Cell::new(false);
 
     // Create the workspace once the container div is in the DOM, then load the project.
@@ -321,6 +359,7 @@ fn App() -> impl IntoView {
         };
         let on_change = Closure::<dyn FnMut()>::new(move || {
             ctx.sync_current();
+            ctx.design_rev.update(|r| *r += 1);
             ctx.autosave();
         });
         js::init_workspace(&div, on_change.as_ref().unchecked_ref());
@@ -581,6 +620,7 @@ fn App() -> impl IntoView {
                             ctx.bindings.update(|b| {
                                 if v.is_empty() { b.remove(&iface2); } else { b.insert(iface2.clone(), v); }
                             });
+                            ctx.design_rev.update(|r| *r += 1);
                             ctx.autosave();
                         }>
                             <option value="" selected=cur.is_none()>"stub"</option>
@@ -615,10 +655,16 @@ fn App() -> impl IntoView {
             <header>
                 <h1>"brickwit \u{2013} Blockly to WebAssembly components"</h1>
                 <span class="spacer"></span>
+                <button id="view-design" class="viewswitch" class:active=move || !ctx.test_view.get()
+                    on:click=move |_| ctx.set_view(false)>"Design"</button>
+                <button id="view-test" class="viewswitch" class:active=move || ctx.test_view.get()
+                    on:click=move |_| ctx.set_view(true)>"Test"</button>
+                <span class="spacer"></span>
                 <button id="save-project" on:click=save_project>"Save project"</button>
                 <button id="open-project" on:click=open_project>"Open project"</button>
             </header>
-            <main>
+            <notebook::Notebook />
+            <main class:hidden=move || ctx.test_view.get()>
                 <aside class="left">
                     <h2>"Sources"</h2>
                     <ul id="sources">{source_list}</ul>

@@ -15,12 +15,14 @@ pub mod error;
 pub mod ir;
 #[cfg(feature = "wasm-bindgen")]
 pub mod js;
+pub mod notebook;
 pub mod project;
 pub mod typeck;
 pub mod types;
 
 pub use analysis::{Analysis, FuncInfo, ParamInfo, analyze};
 pub use error::CompileError;
+pub use notebook::{Cell, CellAnalysis, Notebook, analyze_cell, compile_cell};
 pub use project::{Project, Source, SourceKind};
 
 use component::World;

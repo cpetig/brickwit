@@ -674,6 +674,7 @@ impl<'a> FuncGen<'a> {
                 self.i(I::End);
             }
             StmtKind::Expr(call) => self.call(call),
+            StmtKind::Trap => self.i(I::Unreachable),
             StmtKind::ForEach { var, list, body } => {
                 let Ty::List(elem) = &list.ty else {
                     unreachable!("typeck checked the list type")

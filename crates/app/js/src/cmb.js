@@ -3,6 +3,8 @@ import * as Blockly from 'blockly';
 import { runComponent, transpileAndRun } from './run.js';
 import { hue, setTypeInfo, typeInfo } from './blocks.js';
 import { defaultText } from './values.js';
+import { NotebookRunner } from './notebook.js';
+import { renderMarkdown as renderMd, renderValue } from './viz.js';
 
 const COLOUR = 290;
 
@@ -14,6 +16,12 @@ let signatures = new Map();
 let currentExport = { key: '', params: [], result: null };
 
 const sigKey = (iface, func) => `${iface ?? ''}|${func}`;
+/** Signatures of the designed component's exports, for cm_call blocks in notebook cells. */
+let cellSignatures = new Map();
+const sigFor = (block, iface, func) => {
+  const w = block.workspace?.targetWorkspace ?? block.workspace;
+  return (w?.cmbCell ? cellSignatures : signatures).get(sigKey(iface, func));
+};
 
 // ---- block definitions ------------------------------------------------------------------
 Blockly.Blocks['cm_function'] = {
@@ -73,7 +81,7 @@ Blockly.Blocks['cm_call'] = {
     this.shape_();
   },
   shape_() {
-    const sig = signatures.get(sigKey(this.iface_, this.func_));
+    const sig = sigFor(this, this.iface_, this.func_);
     this.setColour(hue(this.iface_));
     this.setInputsInline(false);
     this.appendDummyInput('HEAD').appendField(this.func_);
@@ -93,6 +101,42 @@ Blockly.Blocks['cm_call'] = {
     }
     const sigText = `${this.func_}(${sig.params.map((p) => p.name + ': ' + p.type).join(', ')})${sig.result ? ' -> ' + sig.result : ''}`;
     this.setTooltip((this.iface_ ? this.iface_ + '\n' : '') + sigText + (sig.docs ? '\n' + sig.docs : ''));
+  },
+};
+
+// ---- notebook blocks (M4) ---------------------------------------------------------------------
+Blockly.Blocks['cm_cell'] = {
+  init() {
+    this.appendDummyInput().appendField('cell');
+    this.appendStatementInput('BODY');
+    this.appendValueInput('VALUE').setAlign(Blockly.inputs.Align.RIGHT).appendField('result');
+    this.setColour(COLOUR);
+    this.setDeletable(false);
+    this.setTooltip('Notebook cell: statements, then the result expression shown below the cell.');
+  },
+};
+Blockly.Blocks['cm_cell_ref'] = {
+  init() {
+    this.cell_ = '';
+    this.appendDummyInput().appendField('result of').appendField(new Blockly.FieldLabelSerializable(''), 'NAME');
+    this.setOutput(true, null);
+    this.setColour(260);
+    this.setTooltip('Stored result of an earlier cell.');
+  },
+  saveExtraState() { return { cell: this.cell_ }; },
+  loadExtraState(st) {
+    this.cell_ = st.cell ?? '';
+    this.getField('NAME').setValue(this.cell_);
+  },
+};
+Blockly.Blocks['cm_assert'] = {
+  init() {
+    this.appendValueInput('COND').appendField('assert');
+    this.appendDummyInput().appendField('message').appendField(new Blockly.FieldTextInput('assertion failed'), 'MSG');
+    this.setPreviousStatement(true, null);
+    this.setNextStatement(true, null);
+    this.setColour(0);
+    this.setTooltip('Fails the cell (red, with the message) if the condition is false.');
   },
 };
 
@@ -200,6 +244,8 @@ export function setAnalysis(analysisJson) {
   const a = JSON.parse(analysisJson);
   signatures = new Map();
   for (const f of a.imports ?? []) signatures.set(sigKey(f.iface, f.func), f);
+  cellSignatures = new Map();
+  for (const f of a.exports ?? []) cellSignatures.set(sigKey(f.iface, f.func), f);
   setTypeInfo(a.types, a.variable_types);
 }
 
@@ -218,6 +264,8 @@ let loading = false;
 export function loadWorkspace(stateJson) {
   clearErrors();
   loading = true;
+  // Blockly delivers events asynchronously (after `loading` is reset), so suppress them while loading.
+  Blockly.Events.disable();
   try {
     ws.clear();
     Blockly.serialization.workspaces.load(JSON.parse(stateJson), ws);
@@ -227,6 +275,7 @@ export function loadWorkspace(stateJson) {
   } catch (e) {
     return String(e && e.message ? e.message : e);
   } finally {
+    Blockly.Events.enable();
     loading = false;
   }
 }
@@ -274,6 +323,132 @@ export async function runExport(bytes, targetJson, argsJson, importsJson) {
   return JSON.stringify(out);
 }
 
+// ---- notebook cells: one lazily injected workspace per code cell ------------------------------------
+const cellWs = new Map(); // id -> { ws, pending: { state, toolbox }, onChange, observer }
+
+export function emptyCellWorkspace() {
+  return JSON.stringify({ blocks: { languageVersion: 0, blocks: [{ type: 'cm_cell', x: 30, y: 30, deletable: false }] } });
+}
+
+function cellLoadState(c, stateJson) {
+  c.loading = true;
+  Blockly.Events.disable(); // see loadWorkspace
+  try {
+    c.ws.clear();
+    Blockly.serialization.workspaces.load(JSON.parse(stateJson || emptyCellWorkspace()), c.ws);
+    c.ws.getTopBlocks(false).filter((b) => b.type === 'cm_cell').forEach((b) => b.setDeletable(false));
+    c.ws.clearUndo();
+    return '';
+  } catch (e) {
+    return String(e && e.message ? e.message : e);
+  } finally {
+    Blockly.Events.enable();
+    c.loading = false;
+  }
+}
+
+/** Register a cell workspace in `div`; the Blockly workspace is injected when the div first becomes visible. */
+export function cellInject(id, div, stateJson, toolboxJson, onChange) {
+  cellDispose(id);
+  const c = { ws: null, pending: { state: stateJson, toolbox: toolboxJson }, observer: null, loading: false, div };
+  cellWs.set(id, c);
+  const doInject = () => {
+    if (c.ws || cellWs.get(id) !== c) return;
+    c.ws = Blockly.inject(div, {
+      toolbox: c.pending.toolbox ? JSON.parse(c.pending.toolbox) : EMPTY_TOOLBOX,
+      trashcan: true,
+      grid: { spacing: 20, length: 3, colour: '#ccc', snap: true },
+    });
+    c.ws.cmbCell = true;
+    c.ws.registerToolboxCategoryCallback(CATEGORY_KEY, variablesFlyout);
+    new ResizeObserver(() => Blockly.svgResize(c.ws)).observe(div);
+    const err = cellLoadState(c, c.pending.state);
+    if (err) console.warn('cell workspace', id, err);
+    let timer = null;
+    c.ws.addChangeListener((e) => {
+      if (e.isUiEvent || c.loading) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => onChange && onChange(id), 400);
+    });
+    if (c.observer) c.observer.disconnect();
+  };
+  c.observer = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) doInject();
+  });
+  c.observer.observe(div);
+}
+
+export function cellDispose(id) {
+  const c = cellWs.get(id);
+  if (!c) return;
+  c.observer?.disconnect();
+  c.ws?.dispose();
+  cellWs.delete(id);
+}
+
+/** Workspace JSON of a cell, or '' if its workspace is not injected yet (the stored state is then current). */
+export function cellSave(id) {
+  const c = cellWs.get(id);
+  return c?.ws ? JSON.stringify(Blockly.serialization.workspaces.save(c.ws)) : '';
+}
+
+/** Replace the content of a cell workspace; returns '' or an error message. */
+export function cellLoad(id, stateJson) {
+  const c = cellWs.get(id);
+  if (!c) return '';
+  c.pending.state = stateJson;
+  return c.ws ? cellLoadState(c, stateJson) : '';
+}
+
+export function cellSetToolbox(id, toolboxJson) {
+  const c = cellWs.get(id);
+  if (!c) return;
+  c.pending.toolbox = toolboxJson;
+  if (c.ws) c.ws.updateToolbox(toolboxJson ? JSON.parse(toolboxJson) : EMPTY_TOOLBOX);
+}
+
+/** Mark a block of a cell as erroneous; returns false if unknown. */
+export function cellHighlight(id, blockId, message) {
+  const c = cellWs.get(id);
+  cellClearErrors(id);
+  const b = c?.ws && c.ws.getBlockById(blockId);
+  if (!b) return false;
+  b.setWarningText(message || 'error');
+  b.setHighlighted(true);
+  c.errorBlock = b;
+  return true;
+}
+export function cellClearErrors(id) {
+  const c = cellWs.get(id);
+  if (c?.errorBlock && !c.errorBlock.isDeadOrDying()) {
+    c.errorBlock.setWarningText(null);
+    c.errorBlock.setHighlighted(false);
+  }
+  if (c) c.errorBlock = null;
+}
+
+// ---- notebook execution / rendering -----------------------------------------------------------
+const runner = new NotebookRunner();
+
+/** Instantiate the designed component (once per build fingerprint). */
+export async function nbPrepare(bytes, importsJson, fp) {
+  await runner.prepare(new Uint8Array(bytes), JSON.parse(importsJson), typeInfo.types, fp);
+}
+export function nbReset() { runner.reset(); }
+
+/** Run a cell component; spec JSON { resultType, refs }; returns the output JSON string. */
+export async function nbRunCell(bytes, specJson) {
+  return JSON.stringify(await runner.runCell(new Uint8Array(bytes), JSON.parse(specJson), typeInfo.types));
+}
+
+/** Visualize a stored value by type into `div`. */
+export function renderOutput(div, typeKey, valueJson) {
+  div.replaceChildren(renderValue(typeKey, JSON.parse(valueJson), typeInfo.types));
+}
+
+/** Markdown -> sanitized HTML. */
+export function renderMarkdown(text) { return renderMd(text); }
+
 /** Open a file picker; resolves { name, text, base64 } or null if cancelled. */
 export function pickFile(accept) {
   return new Promise((resolve) => {
@@ -299,4 +474,4 @@ export function pickFile(accept) {
 export { transpileAndRun };
 
 // Debug/test hook (used by the headless smoke test).
-if (typeof window !== 'undefined') window.__cmb = { Blockly, workspace: () => ws };
+if (typeof window !== 'undefined') window.__cmb = { Blockly, workspace: () => ws, cellWorkspace: (id) => cellWs.get(id)?.ws ?? null };

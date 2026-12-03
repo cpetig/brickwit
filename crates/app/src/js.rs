@@ -30,4 +30,36 @@ extern "C" {
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = pickFile)]
     pub async fn pick_file(accept: &str) -> JsValue;
+    // ---- notebook ----
+    #[wasm_bindgen(js_name = emptyCellWorkspace)]
+    pub fn empty_cell_workspace() -> String;
+    #[wasm_bindgen(js_name = cellInject)]
+    pub fn cell_inject(
+        id: &str,
+        div: &web_sys::Element,
+        state_json: &str,
+        toolbox_json: &str,
+        on_change: &js_sys::Function,
+    );
+    #[wasm_bindgen(js_name = cellDispose)]
+    pub fn cell_dispose(id: &str);
+    #[wasm_bindgen(js_name = cellSave)]
+    pub fn cell_save(id: &str) -> String;
+    #[wasm_bindgen(js_name = cellLoad)]
+    pub fn cell_load(id: &str, state_json: &str) -> String;
+    #[wasm_bindgen(js_name = cellSetToolbox)]
+    pub fn cell_set_toolbox(id: &str, toolbox_json: &str);
+    #[wasm_bindgen(js_name = cellHighlight)]
+    pub fn cell_highlight(id: &str, block_id: &str, message: &str) -> bool;
+    #[wasm_bindgen(js_name = cellClearErrors)]
+    pub fn cell_clear_errors(id: &str);
+    #[wasm_bindgen(js_name = nbPrepare, catch)]
+    pub async fn nb_prepare(bytes: &[u8], imports_json: &str, fp: &str)
+    -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = nbRunCell, catch)]
+    pub async fn nb_run_cell(bytes: &[u8], spec_json: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = renderOutput)]
+    pub fn render_output(div: &web_sys::Element, type_key: &str, value_json: &str);
+    #[wasm_bindgen(js_name = renderMarkdown)]
+    pub fn render_markdown(text: &str) -> String;
 }

@@ -160,6 +160,47 @@ fn fixed_categories(lists: &[Ty], tuples: &[Ty]) -> Vec<Value> {
 /// named types. Types defined at world level go to "World types". Only supported
 /// functions get a block.
 pub fn toolbox(world: &World) -> Value {
+    json!({ "kind": "categoryToolbox", "contents": build(world, &world.import_info, true) })
+}
+
+/// The toolbox of a notebook cell (`world` is the designed world): like [`toolbox`] but
+/// without the "Function" category, with one "Component" category holding a `cm_call` per
+/// supported export of the world (instead of the imports), "Cells" with a `cm_cell_ref`
+/// per name in `cells`, and "Test" with `cm_assert`.
+pub fn cell_toolbox(world: &World, cells: &[String]) -> Value {
+    let mut contents = build(world, &world.export_info, false);
+    contents.retain(|c| c["name"] != "Function");
+    let calls: Vec<Value> = world
+        .export_info
+        .iter()
+        .filter(|f| f.supported)
+        .map(call_block)
+        .collect();
+    let mut extra = vec![category("Component", 330, calls)];
+    if !cells.is_empty() {
+        let refs = cells
+            .iter()
+            .map(|c| generic("cm_cell_ref", json!({ "cell": c })))
+            .collect();
+        extra.push(category("Cells", 180, refs));
+    }
+    extra.push(category(
+        "Test",
+        0,
+        vec![json!({ "kind": "block", "type": "cm_assert", "fields": { "MSG": "" } })],
+    ));
+    // Right after "Variables"; the per-interface categories only hold type blocks here.
+    let at = contents
+        .iter()
+        .position(|c| c["name"] == "Variables")
+        .map_or(contents.len(), |i| i + 1);
+    contents.splice(at..at, extra);
+    json!({ "kind": "categoryToolbox", "contents": contents })
+}
+
+/// Categories of a toolbox; `calls` are the functions callable from the blocks, shown in
+/// their interface's category if `group_calls`.
+fn build(world: &World, calls: &[FuncInfo], group_calls: bool) -> Vec<Value> {
     let used = world.signature_types();
     let mut lists = Vec::new();
     let mut tuples = Vec::new();
@@ -195,7 +236,7 @@ pub fn toolbox(world: &World) -> Value {
             })
     };
     let mut entries: Vec<(usize, Value)> = Vec::new();
-    for f in world.import_info.iter().filter(|f| f.supported) {
+    for f in calls.iter().filter(|f| f.supported && group_calls) {
         let name = f.iface.as_deref().unwrap_or(WORLD_IMPORTS);
         entries.push((group(name), call_block(f)));
     }
@@ -220,5 +261,5 @@ pub fn toolbox(world: &World) -> Value {
             .into_iter()
             .map(|(name, blocks)| category(&name, hue(&name), blocks)),
     );
-    json!({ "kind": "categoryToolbox", "contents": contents })
+    contents
 }
