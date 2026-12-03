@@ -1,6 +1,8 @@
 //! JavaScript entry point (feature `wasm-bindgen`).
 
-use crate::{CompileError, blockly::Workspace, compile_workspaces};
+use crate::{
+    CompileError, Project, analyze, blockly::Workspace, compile_project, compile_workspaces,
+};
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
@@ -19,6 +21,31 @@ extern "C" {
 #[wasm_bindgen]
 pub fn compile_js(wit: &str, world: &str, workspaces_json_array: &str) -> Result<Vec<u8>, JsValue> {
     compile_json(wit, world, workspaces_json_array).map_err(error_to_js)
+}
+
+/// Analyzes a project (JSON string, see [`Project`]); returns the `Analysis` as a JSON
+/// string. Errors are thrown like in [`compile_js`].
+#[wasm_bindgen]
+pub fn analyze_js(project_json: &str) -> Result<String, JsValue> {
+    let run = || {
+        let analysis = analyze(&parse_project(project_json)?)?;
+        serde_json::to_string(&analysis)
+            .map_err(|e| CompileError::new(format!("cannot serialize analysis: {e}")))
+    };
+    run().map_err(error_to_js)
+}
+
+/// Compiles a project (JSON string, see [`Project`]) into a component. Errors are
+/// thrown like in [`compile_js`].
+#[wasm_bindgen]
+pub fn compile_project_js(project_json: &str) -> Result<Vec<u8>, JsValue> {
+    parse_project(project_json)
+        .and_then(|p| compile_project(&p))
+        .map_err(error_to_js)
+}
+
+fn parse_project(json: &str) -> Result<Project, CompileError> {
+    serde_json::from_str(json).map_err(|e| CompileError::new(format!("invalid project JSON: {e}")))
 }
 
 fn compile_json(

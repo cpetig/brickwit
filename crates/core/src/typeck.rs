@@ -11,8 +11,13 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 /// Checks one workspace and lowers its `cm_function` block to IR.
-/// `sigs` are the exported functions of the world; the function is matched by name.
-pub fn check_workspace(ws: &Workspace, sigs: &[Signature]) -> Result<Function> {
+/// `exports` are the exported functions of the world (the function is matched by export
+/// key), `imports` the functions it imports (`cm_call` blocks refer to them).
+pub fn check_workspace(
+    ws: &Workspace,
+    exports: &[FuncDecl],
+    imports: &[FuncDecl],
+) -> Result<Function> {
     let mut hats = ws.blocks.blocks.iter().filter(|b| b.ty == "cm_function");
     let hat = hats
         .next()
@@ -24,11 +29,14 @@ pub fn check_workspace(ws: &Workspace, sigs: &[Signature]) -> Result<Function> {
         ));
     }
     let name = require_field(hat, "NAME")?;
-    let sig = sigs.iter().find(|s| s.name == name).ok_or_else(|| {
+    let decl = exports.iter().find(|d| d.key() == name).ok_or_else(|| {
         CompileError::at(
             &hat.id,
             format!("the world exports no function named '{name}'"),
         )
+    })?;
+    let sig = decl.sig.as_ref().map_err(|reason| {
+        CompileError::at(&hat.id, format!("cannot implement '{name}': {reason}"))
     })?;
 
     let mut locals = Vec::new();
@@ -44,7 +52,7 @@ pub fn check_workspace(ws: &Workspace, sigs: &[Signature]) -> Result<Function> {
         locals.push(ty);
     }
 
-    let checker = Checker { sig, vars };
+    let checker = Checker { sig, imports, vars };
     let body = checker.stmts(hat.input("BODY"))?;
     if sig.result.is_some() && !always_returns(&body) {
         return Err(CompileError::at(
@@ -53,6 +61,7 @@ pub fn check_workspace(ws: &Workspace, sigs: &[Signature]) -> Result<Function> {
         ));
     }
     Ok(Function {
+        key: name.to_owned(),
         sig: sig.clone(),
         locals,
         body,
@@ -71,6 +80,7 @@ fn always_returns(stmts: &[Stmt]) -> bool {
 
 struct Checker<'a> {
     sig: &'a Signature,
+    imports: &'a [FuncDecl],
     vars: HashMap<&'a str, (LocalId, Ty)>,
 }
 
@@ -133,6 +143,10 @@ fn unknown_op(block: &Block, op: &str) -> CompileError {
     )
 }
 
+fn display_key(iface: Option<&str>, func: &str) -> String {
+    iface.map_or_else(|| func.to_owned(), |i| format!("{i}#{func}"))
+}
+
 fn not(id: &str, e: Expr) -> Expr {
     Expr {
         block_id: id.to_owned(),
@@ -141,7 +155,7 @@ fn not(id: &str, e: Expr) -> Expr {
     }
 }
 
-impl Checker<'_> {
+impl<'a> Checker<'a> {
     // ---- statements ----
 
     fn stmts(&self, first: Option<&Block>) -> Result<Vec<Stmt>> {
@@ -173,6 +187,16 @@ impl Checker<'_> {
                 StmtKind::Set(id, self.typed_expr(require(b, "VALUE")?, ty)?)
             }
             "controls_if" => self.if_chain(b)?,
+            "cm_call" => {
+                let (call, sig) = self.call(b)?;
+                if sig.result.is_some() {
+                    return Err(CompileError::at(
+                        &b.id,
+                        "the result of a call must be used (calls with a result are values)",
+                    ));
+                }
+                StmtKind::Expr(call)
+            }
             "controls_whileUntil" => {
                 let mut cond = self.typed_expr(require(b, "BOOL")?, Ty::Bool)?;
                 match require_field(b, "MODE")? {
@@ -248,6 +272,58 @@ impl Checker<'_> {
             .ok_or_else(|| CompileError::at(&b.id, "reference to an undeclared variable"))
     }
 
+    /// Checks a `cm_call` block against the import it names.
+    fn call(&self, b: &Block) -> Result<(Call, &'a Signature)> {
+        let func = b
+            .extra_state
+            .get("func")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CompileError::at(&b.id, "call block does not name a function"))?;
+        let iface = b.extra_state.get("iface").and_then(Value::as_str);
+        let (import, decl) = self
+            .imports
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name == func && d.iface.as_deref() == iface)
+            .ok_or_else(|| {
+                CompileError::at(
+                    &b.id,
+                    format!(
+                        "the world imports no function '{}'",
+                        display_key(iface, func)
+                    ),
+                )
+            })?;
+        let sig = decl.sig.as_ref().map_err(|reason| {
+            CompileError::at(
+                &b.id,
+                format!("cannot call '{}': {reason}", display_key(iface, func)),
+            )
+        })?;
+        let given = b
+            .inputs
+            .iter()
+            .filter(|(k, _)| k.starts_with("ARG") && b.input(k).is_some())
+            .count();
+        if given != sig.params.len() {
+            return Err(CompileError::at(
+                &b.id,
+                format!(
+                    "'{}' takes {} argument(s) but {given} given",
+                    display_key(iface, func),
+                    sig.params.len()
+                ),
+            ));
+        }
+        let args = sig
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, (_, ty))| self.typed_expr(require(b, &format!("ARG{i}"))?, *ty))
+            .collect::<Result<_>>()?;
+        Ok((Call { import, args }, sig))
+    }
+
     /// Infers `b` and requires it to have type `ty`.
     fn typed_expr(&self, b: &Block, ty: Ty) -> Result<Expr> {
         let e = self.expr(b, Some(ty))?;
@@ -293,6 +369,13 @@ impl Checker<'_> {
             "variables_get" => {
                 let (id, ty) = self.var(b)?;
                 (ty, ExprKind::Local(id))
+            }
+            "cm_call" => {
+                let (call, sig) = self.call(b)?;
+                let ty = sig.result.ok_or_else(|| {
+                    CompileError::at(&b.id, "this function returns nothing, so it is no value")
+                })?;
+                (ty, ExprKind::Call(call))
             }
             "math_arithmetic" => {
                 let op = match require_field(b, "OP")? {

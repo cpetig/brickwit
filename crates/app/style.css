@@ -1,14 +1,31 @@
-html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; font-size: 14px; }
 .app { display: flex; flex-direction: column; height: 100vh; }
-header { background: #3b2f63; color: #fff; padding: 8px 16px; }
+header { background: #3b2f63; color: #fff; padding: 8px 16px; display: flex; align-items: center; gap: 8px; }
 header h1 { margin: 0; font-size: 18px; }
+header .spacer { flex: 1; }
 main { flex: 1; display: flex; min-height: 0; }
-#blockly { flex: 1; min-width: 0; }
-aside { width: 340px; padding: 12px; overflow: auto; border-left: 1px solid #ccc; background: #fafafa; }
+.center { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#tabs { display: flex; gap: 2px; background: #eee; padding: 4px 4px 0; overflow-x: auto; }
+.tab { margin: 0; padding: 6px 12px; border: 1px solid #ccc; border-bottom: none; background: #ddd; cursor: pointer; border-radius: 4px 4px 0 0; white-space: nowrap; }
+.tab.active { background: #fff; font-weight: bold; }
+.tab:disabled { color: #999; cursor: not-allowed; text-decoration: line-through; }
+#blockly { flex: 1; min-height: 0; }
+aside { padding: 12px; overflow: auto; background: #fafafa; box-sizing: border-box; }
+aside.left { width: 300px; border-right: 1px solid #ccc; }
+aside.right { width: 320px; border-left: 1px solid #ccc; }
 aside h2 { font-size: 14px; margin: 12px 0 4px; }
-pre.wit { background: #fff; border: 1px solid #ddd; padding: 8px; margin: 0; font-size: 13px; }
-label { display: inline-block; margin-right: 8px; }
-input { width: 80px; }
-button { margin: 6px 6px 0 0; padding: 6px 12px; }
-.result { font-size: 18px; margin-top: 10px; }
+aside select { max-width: 100%; }
+ul#sources { list-style: none; padding: 0; margin: 0 0 4px; }
+ul#sources li { display: flex; gap: 4px; align-items: center; padding: 2px 0; }
+.srcname { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.editor { display: flex; flex-direction: column; gap: 4px; margin: 8px 0; }
+.editor textarea { font-family: monospace; font-size: 12px; }
+pre.wit { background: #fff; border: 1px solid #ddd; padding: 8px; margin: 0; font-size: 12px; overflow: auto; max-height: 40vh; }
+.param { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+.param label { min-width: 70px; }
+.ty { color: #777; }
+input.arg { width: 110px; }
+button { margin: 6px 6px 0 0; padding: 4px 10px; }
+.result { font-size: 16px; margin-top: 10px; font-family: monospace; }
 .error { color: #b00020; margin-top: 10px; white-space: pre-wrap; }
+#calllog { font-family: monospace; font-size: 12px; padding-left: 22px; }

@@ -4,9 +4,9 @@
 //! block it came from. It is deliberately structured (no gotos), so codegen maps
 //! it straight onto wasm blocks and loops.
 //!
-//! Growth path: M2 adds `ExprKind::Call` (imported functions) and `StmtKind::Expr`;
-//! M3 adds more `Ty` variants (string, list, record, variant, ...) whose
-//! canonical-ABI lowering/lifting lives in codegen; async adds suspending calls.
+//! Growth path: M3 adds more `Ty` variants (string, list, record, variant, ...) whose
+//! canonical-ABI lowering/lifting lives in codegen; async adds suspending calls
+//! (a flag on [`Call`] / [`FuncDecl`]).
 
 /// Value types. Only flat primitives for now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,17 +59,40 @@ impl Ty {
     }
 }
 
-/// An exported function's signature, taken from the WIT world.
+/// A function signature, taken from the WIT world.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Signature {
-    pub name: String,
     pub params: Vec<(String, Ty)>,
     pub result: Option<Ty>,
+}
+
+/// A function of the world: an export to implement or an import to call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FuncDecl {
+    /// Qualified interface name (`ns:pkg/iface@ver`), `None` for world-level functions.
+    pub iface: Option<String>,
+    pub name: String,
+    /// `Err` holds the reason the function uses features we cannot compile yet.
+    pub sig: Result<Signature, String>,
+}
+
+impl FuncDecl {
+    /// `name` for world-level functions, else `iface#name`. This is the export key of
+    /// the project format, the import key of the analysis, and (legacy mangling) the
+    /// core wasm export name.
+    pub fn key(&self) -> String {
+        match &self.iface {
+            Some(i) => format!("{i}#{}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 /// A function body ready for codegen.
 #[derive(Debug)]
 pub struct Function {
+    /// Export key, see [`FuncDecl::key`].
+    pub key: String,
     pub sig: Signature,
     /// Types of the locals (variables); local `i` is [`LocalId`]`(i)`.
     /// Parameters are addressed separately via [`ExprKind::Param`].
@@ -99,6 +122,16 @@ pub enum StmtKind {
         cond: Expr,
         body: Vec<Stmt>,
     },
+    /// A call evaluated for its effects (only result-less calls so far).
+    Expr(Call),
+}
+
+/// Call of an imported function.
+#[derive(Debug)]
+pub struct Call {
+    /// Index into the world's import list.
+    pub import: usize,
+    pub args: Vec<Expr>,
 }
 
 #[derive(Debug)]
@@ -120,6 +153,7 @@ pub enum ExprKind {
     /// Short-circuiting `||`.
     Or(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
+    Call(Call),
 }
 
 /// Literal in its core wasm representation (`bool`/`u32` are carried as `I32`,

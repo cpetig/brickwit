@@ -1,40 +1,61 @@
 //! Lowers the typed IR to a core wasm module following the canonical ABI.
 //!
-//! The module exports each function under its WIT name (flat primitives need no
-//! lifting/lowering), plus `memory` and a bump-allocator `cabi_realloc`, which the
+//! The module exports each function under its export key (`calc`, `iface#calc`; flat
+//! primitives need no lifting/lowering) and imports the world's supported imported
+//! functions (module `$root` or the interface name, field = function name; the legacy
+//! names `wit-component` expects), plus `memory` and a bump-allocator `cabi_realloc`, which the
 //! component adapter requires and which later milestones use for strings/lists.
 
 use crate::ir::*;
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, ExportKind, ExportSection, Function as WasmFunc,
-    FunctionSection, GlobalSection, GlobalType, Instruction as I, MemorySection, MemoryType,
-    Module, TypeSection, ValType,
+    BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function as WasmFunc,
+    FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction as I, MemorySection,
+    MemoryType, Module, TypeSection, ValType,
 };
 
 const PAGE_SHIFT: i32 = 16;
 /// First heap address handed out by the bump allocator (keeps 0 free as null).
 const HEAP_START: i32 = 16;
 
-/// Builds the core module for the given functions.
-pub fn module(funcs: &[Function]) -> Vec<u8> {
+fn func_type(types: &mut TypeSection, sig: &Signature) -> u32 {
+    let params: Vec<_> = sig.params.iter().map(|(_, t)| val_type(*t)).collect();
+    let results: Vec<_> = sig.result.map(val_type).into_iter().collect();
+    types.ty().function(params, results);
+    types.len() - 1
+}
+
+/// Builds the core module for the given functions. `imports` is the world's import list
+/// (as indexed by [`Call::import`]); the ones with an unsupported signature are skipped.
+pub fn module(funcs: &[Function], imports: &[FuncDecl]) -> Vec<u8> {
     let mut types = TypeSection::new();
+    let mut import_section = ImportSection::new();
     let mut functions = FunctionSection::new();
     let mut exports = ExportSection::new();
     let mut code = CodeSection::new();
 
+    // Imported functions come first in the function index space.
+    let mut import_funcs = vec![None; imports.len()];
+    let mut n_imports = 0;
+    for (i, d) in imports.iter().enumerate() {
+        let Ok(sig) = &d.sig else { continue };
+        let ty = func_type(&mut types, sig);
+        let module = d.iface.as_deref().unwrap_or("$root");
+        import_section.import(module, &d.name, EntityType::Function(ty));
+        import_funcs[i] = Some(n_imports);
+        n_imports += 1;
+    }
+
     for (i, f) in funcs.iter().enumerate() {
-        let params: Vec<_> = f.sig.params.iter().map(|(_, t)| val_type(*t)).collect();
-        let results: Vec<_> = f.sig.result.map(val_type).into_iter().collect();
-        types.ty().function(params, results);
-        functions.function(i as u32);
-        exports.export(&f.sig.name, ExportKind::Func, i as u32);
-        code.function(&FuncGen::new(f).finish());
+        let idx = n_imports + i as u32;
+        functions.function(func_type(&mut types, &f.sig));
+        exports.export(&f.key, ExportKind::Func, idx);
+        code.function(&FuncGen::new(f, &import_funcs).finish());
     }
 
     // cabi_realloc(old_ptr, old_size, align, new_size) -> ptr
-    let realloc_idx = funcs.len() as u32;
+    let realloc_idx = n_imports + funcs.len() as u32;
     types.ty().function([ValType::I32; 4], [ValType::I32]);
-    functions.function(realloc_idx);
+    functions.function(types.len() - 1);
     exports.export("cabi_realloc", ExportKind::Func, realloc_idx);
     code.function(&realloc());
     exports.export("memory", ExportKind::Memory, 0);
@@ -60,6 +81,7 @@ pub fn module(funcs: &[Function]) -> Vec<u8> {
     let mut module = Module::new();
     module
         .section(&types)
+        .section(&import_section)
         .section(&functions)
         .section(&memories)
         .section(&globals)
@@ -151,14 +173,17 @@ fn val_type(ty: Ty) -> ValType {
 
 struct FuncGen<'a> {
     func: &'a Function,
+    /// Core function index of each import (`None` for unsupported ones).
+    import_funcs: &'a [Option<u32>],
     out: WasmFunc,
 }
 
 impl<'a> FuncGen<'a> {
-    fn new(func: &'a Function) -> Self {
+    fn new(func: &'a Function, import_funcs: &'a [Option<u32>]) -> Self {
         let locals: Vec<_> = func.locals.iter().map(|t| (1, val_type(*t))).collect();
         Self {
             func,
+            import_funcs,
             out: WasmFunc::new(locals),
         }
     }
@@ -218,7 +243,16 @@ impl<'a> FuncGen<'a> {
                 self.out.instruction(&I::End);
                 self.out.instruction(&I::End);
             }
+            StmtKind::Expr(call) => self.call(call),
         }
+    }
+
+    fn call(&mut self, call: &Call) {
+        for a in &call.args {
+            self.expr(a);
+        }
+        let idx = self.import_funcs[call.import].expect("typeck rejects unsupported imports");
+        self.out.instruction(&I::Call(idx));
     }
 
     fn expr(&mut self, e: &Expr) {
@@ -250,6 +284,7 @@ impl<'a> FuncGen<'a> {
             }
             ExprKind::And(l, r) => self.short_circuit(l, r, true),
             ExprKind::Or(l, r) => self.short_circuit(l, r, false),
+            ExprKind::Call(call) => self.call(call),
             ExprKind::Not(x) => {
                 self.expr(x);
                 self.out.instruction(&I::I32Eqz);

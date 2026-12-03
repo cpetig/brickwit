@@ -1,21 +1,40 @@
-//! Single integration point with `cmb-core`, plus the .wasm download helper.
+//! Single integration point with `cmb-core` (analysis, compilation), plus browser helpers
+//! (download, localStorage).
+use cmb_core::{Analysis, Project};
 use wasm_bindgen::JsCast;
 
-pub struct CompileFailure {
+pub struct Failure {
     pub message: String,
     pub block_id: Option<String>,
 }
 
-pub fn compile(wit: &str, world: &str, workspace_json: &str) -> Result<Vec<u8>, CompileFailure> {
-    cmb_core::compile(wit, world, &[workspace_json]).map_err(|e| CompileFailure { message: e.message, block_id: e.block_id })
+impl From<cmb_core::CompileError> for Failure {
+    fn from(e: cmb_core::CompileError) -> Self {
+        Failure {
+            message: e.message,
+            block_id: e.block_id,
+        }
+    }
 }
 
-pub fn download(name: &str, bytes: &[u8]) {
+pub fn analyze(project: &Project) -> Result<Analysis, Failure> {
+    Ok(cmb_core::analyze(project)?)
+}
+
+pub fn compile_project(project: &Project) -> Result<Vec<u8>, Failure> {
+    Ok(cmb_core::compile_project(project)?)
+}
+
+pub fn download(name: &str, mime: &str, bytes: &[u8]) {
     let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes));
     let opts = web_sys::BlobPropertyBag::new();
-    opts.set_type("application/wasm");
-    let Ok(blob) = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts) else { return };
-    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else { return };
+    opts.set_type(mime);
+    let Ok(blob) = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts) else {
+        return;
+    };
+    let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
+        return;
+    };
     let doc = leptos::prelude::document();
     if let Ok(a) = doc.create_element("a") {
         let a: web_sys::HtmlAnchorElement = a.unchecked_into();
@@ -24,4 +43,22 @@ pub fn download(name: &str, bytes: &[u8]) {
         a.click();
     }
     let _ = web_sys::Url::revoke_object_url(&url);
+}
+
+const STORAGE_KEY: &str = "cmb.project";
+
+pub fn storage_save(json: &str) {
+    if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = s.set_item(STORAGE_KEY, json);
+    }
+}
+
+pub fn storage_load() -> Option<String> {
+    web_sys::window()?
+        .local_storage()
+        .ok()
+        .flatten()?
+        .get_item(STORAGE_KEY)
+        .ok()
+        .flatten()
 }
