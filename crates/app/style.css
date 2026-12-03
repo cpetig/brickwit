@@ -100,3 +100,10 @@ details.jt { margin-left: 14px; }
 .jt-string { color: #1b5e20; }
 .jt-boolean { color: #6a1b9a; }
 .jt-null { color: #888; }
+
+/* ---- M6: async badge, live stream results, stub streams ---- */
+.badge-async { margin-left: 6px; padding: 0 5px; font-size: 10px; font-weight: bold; border-radius: 8px; background: #c2185b; color: #fff; vertical-align: middle; }
+.stream { margin-top: 6px; }
+#stream-items { font-family: monospace; font-size: 13px; max-height: 240px; overflow: auto; margin: 4px 0; padding-left: 36px; }
+#stop { background: #fdd; border-color: #c66; }
+.stub-stream input.stub-count { width: 60px; }

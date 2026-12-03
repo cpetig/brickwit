@@ -17,6 +17,8 @@ use wasm_encoder::ValType;
 pub const MAX_FLAT_PARAMS: usize = 16;
 /// Canonical ABI limit of flat results before a return pointer is used.
 pub const MAX_FLAT_RESULTS: usize = 1;
+/// Flat parameter limit of an async-lowered import (more are passed in memory).
+pub const MAX_FLAT_ASYNC_PARAMS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
@@ -37,6 +39,8 @@ pub enum Ty {
     Option(Rc<Ty>),
     Result(Option<Rc<Ty>>, Option<Rc<Ty>>),
     Tuple(Vec<Ty>),
+    /// `list<T, N>`: exactly `N` elements stored inline (like a tuple of `N` equal types).
+    FixedList(Rc<Ty>, u32),
     Named(Rc<Named>),
     /// An `own<R>` handle to a resource (key `<iface>#<name>`). See `ir` for the handle
     /// model.
@@ -44,6 +48,16 @@ pub enum Ty {
     /// A `borrow<R>` handle (key `borrow<<iface>#<name>>`). Only allowed as the type of a
     /// function parameter.
     Borrow(Rc<Resource>),
+    /// The readable end of a `stream<T>` (`None`: `stream` without payload). Key
+    /// `stream<T>` / `stream`. A handle (one `i32`); passing it moves it.
+    Stream(Option<Rc<Ty>>),
+    /// The readable end of a `future<T>` / `future`.
+    Future(Option<Rc<Ty>>),
+    /// The writable end of a stream (internal: key `stream-writer<T>` / `stream-writer`,
+    /// never part of a WIT signature).
+    StreamWriter(Option<Rc<Ty>>),
+    /// The writable end of a future (key `future-writer<T>` / `future-writer`).
+    FutureWriter(Option<Rc<Ty>>),
 }
 
 /// A WIT resource type.
@@ -211,6 +225,38 @@ impl Ty {
         matches!(self, Ty::Resource(_) | Ty::Borrow(_))
     }
 
+    /// A stream or future end (readable or writable).
+    pub fn is_async_handle(&self) -> bool {
+        matches!(
+            self,
+            Ty::Stream(_) | Ty::Future(_) | Ty::StreamWriter(_) | Ty::FutureWriter(_)
+        )
+    }
+
+    /// The readable-end type of a stream/future end (itself for readers).
+    pub fn reader(&self) -> Option<Ty> {
+        match self {
+            Ty::Stream(t) | Ty::StreamWriter(t) => Some(Ty::Stream(t.clone())),
+            Ty::Future(t) | Ty::FutureWriter(t) => Some(Ty::Future(t.clone())),
+            _ => None,
+        }
+    }
+
+    /// The payload of a stream/future end (`None` for unit ones and other types).
+    pub fn payload(&self) -> Option<&Ty> {
+        match self {
+            Ty::Stream(t) | Ty::StreamWriter(t) | Ty::Future(t) | Ty::FutureWriter(t) => {
+                t.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this is a stream/future type that can occur in WIT (a reader end).
+    pub fn is_stream_or_future(&self) -> bool {
+        matches!(self, Ty::Stream(_) | Ty::Future(_))
+    }
+
     pub fn is_enum(&self) -> bool {
         matches!(self, Ty::Named(n) if matches!(n.def, TypeDef::Enum(_)))
     }
@@ -224,7 +270,12 @@ impl Ty {
     /// out as the canonical ABI stores it (see `ir`).
     pub fn is_scalar(&self) -> bool {
         match self {
-            Ty::String | Ty::List(_) | Ty::Option(_) | Ty::Result(..) | Ty::Tuple(_) => false,
+            Ty::String
+            | Ty::List(_)
+            | Ty::Option(_)
+            | Ty::Result(..)
+            | Ty::Tuple(_)
+            | Ty::FixedList(..) => false,
             Ty::Named(n) => matches!(n.def, TypeDef::Enum(_) | TypeDef::Flags(_)),
             _ => true,
         }
@@ -234,6 +285,7 @@ impl Ty {
     pub fn fields(&self) -> Option<Vec<Ty>> {
         match self {
             Ty::Tuple(ts) => Some(ts.clone()),
+            Ty::FixedList(t, n) => Some(vec![(**t).clone(); *n as usize]),
             Ty::Named(n) => match &n.def {
                 TypeDef::Record(fs) => Some(fs.iter().map(|(_, t)| t.clone()).collect()),
                 _ => None,
@@ -299,9 +351,10 @@ impl Ty {
             Ty::Bool | Ty::S8 | Ty::U8 => (1, 1),
             Ty::S16 | Ty::U16 => (2, 2),
             Ty::S32 | Ty::U32 | Ty::F32 | Ty::Char | Ty::Resource(_) | Ty::Borrow(_) => (4, 4),
+            Ty::Stream(_) | Ty::Future(_) | Ty::StreamWriter(_) | Ty::FutureWriter(_) => (4, 4),
             Ty::S64 | Ty::U64 | Ty::F64 => (8, 8),
             Ty::String | Ty::List(_) => (8, 4),
-            Ty::Tuple(_) => {
+            Ty::Tuple(_) | Ty::FixedList(..) => {
                 let l = record_layout(&self.fields().unwrap());
                 (l.size, l.align)
             }
@@ -386,12 +439,17 @@ impl Ty {
             | Ty::U32
             | Ty::Char
             | Ty::Resource(_)
-            | Ty::Borrow(_) => out.push(ValType::I32),
+            | Ty::Borrow(_)
+            | Ty::Stream(_)
+            | Ty::Future(_)
+            | Ty::StreamWriter(_)
+            | Ty::FutureWriter(_) => out.push(ValType::I32),
             Ty::S64 | Ty::U64 => out.push(ValType::I64),
             Ty::F32 => out.push(ValType::F32),
             Ty::F64 => out.push(ValType::F64),
             Ty::String | Ty::List(_) => out.extend([ValType::I32, ValType::I32]),
             Ty::Tuple(ts) => ts.iter().for_each(|t| t.push_flat(out)),
+            Ty::FixedList(t, n) => (0..*n).for_each(|_| t.push_flat(out)),
             Ty::Option(_) | Ty::Result(..) => out.extend(self.variant_flat().unwrap()),
             Ty::Named(n) => match &n.def {
                 TypeDef::Record(fs) => fs.iter().for_each(|(_, t)| t.push_flat(out)),
@@ -424,7 +482,10 @@ impl Ty {
     pub fn walk(&self, f: &mut dyn FnMut(&Ty)) {
         f(self);
         match self {
-            Ty::List(t) | Ty::Option(t) => t.walk(f),
+            Ty::List(t) | Ty::Option(t) | Ty::FixedList(t, _) => t.walk(f),
+            Ty::Stream(t) | Ty::Future(t) | Ty::StreamWriter(t) | Ty::FutureWriter(t) => {
+                t.iter().for_each(|t| t.walk(f));
+            }
             Ty::Result(a, b) => {
                 a.iter().chain(b).for_each(|t| t.walk(f));
             }
@@ -459,6 +520,15 @@ impl fmt::Display for Ty {
             Ty::Char => f.write_str("char"),
             Ty::String => f.write_str("string"),
             Ty::List(t) => write!(f, "list<{t}>"),
+            Ty::FixedList(t, n) => write!(f, "list<{t}, {n}>"),
+            Ty::Stream(None) => f.write_str("stream"),
+            Ty::Stream(Some(t)) => write!(f, "stream<{t}>"),
+            Ty::Future(None) => f.write_str("future"),
+            Ty::Future(Some(t)) => write!(f, "future<{t}>"),
+            Ty::StreamWriter(None) => f.write_str("stream-writer"),
+            Ty::StreamWriter(Some(t)) => write!(f, "stream-writer<{t}>"),
+            Ty::FutureWriter(None) => f.write_str("future-writer"),
+            Ty::FutureWriter(Some(t)) => write!(f, "future-writer<{t}>"),
             Ty::Option(t) => write!(f, "option<{t}>"),
             Ty::Result(None, None) => f.write_str("result"),
             Ty::Result(Some(t), None) => write!(f, "result<{t}>"),
@@ -486,6 +556,28 @@ impl fmt::Display for Ty {
 pub struct TypeTable {
     pub named: BTreeMap<String, Rc<Named>>,
     pub resources: BTreeMap<String, Rc<Resource>>,
+    /// Canonical built-ins of the stream and future types the world's functions mention,
+    /// by reader type key (`stream<u32>`, `future`). Only these can be used in blocks.
+    pub anchors: BTreeMap<String, Anchor>,
+}
+
+/// Core wasm import names of the canonical built-ins for one `stream<T>` / `future<T>`
+/// type. `wit-component` ties them to a *function whose signature mentions the type*:
+/// `[stream-new-<index>]<function>`, where `<index>` is the position of the type in the
+/// function's depth-first list of stream and future types, imported from the function's
+/// module (`$root` or the interface name, prefixed `[export]` for exported functions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchor {
+    pub module: String,
+    pub exported: bool,
+    pub new: String,
+    /// Async-lowered (`[async-lower]...`): returns `BLOCKED` instead of blocking.
+    pub read: String,
+    pub write: String,
+    pub drop_readable: String,
+    pub drop_writable: String,
+    /// Synchronous cancel (returns when the cancelled operation ended).
+    pub cancel_read: String,
 }
 
 impl TypeTable {
@@ -569,11 +661,38 @@ impl Parser<'_> {
             "list" | "option" => {
                 self.eat('<')?;
                 let t = Rc::new(self.ty()?);
+                if w == "list" && self.peek() == Some(',') {
+                    self.pos += 1;
+                    let n = self.word().to_owned();
+                    let n: u32 = n
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| format!("invalid length '{n}' in type '{}'", self.s))?;
+                    self.eat('>')?;
+                    return Ok(Ty::FixedList(t, n));
+                }
                 self.eat('>')?;
                 Ok(if w == "list" {
                     Ty::List(t)
                 } else {
                     Ty::Option(t)
+                })
+            }
+            "stream" | "future" | "stream-writer" | "future-writer" => {
+                let payload = if self.peek() == Some('<') {
+                    self.eat('<')?;
+                    let t = Rc::new(self.ty()?);
+                    self.eat('>')?;
+                    Some(t)
+                } else {
+                    None
+                };
+                Ok(match w.as_str() {
+                    "stream" => Ty::Stream(payload),
+                    "future" => Ty::Future(payload),
+                    "stream-writer" => Ty::StreamWriter(payload),
+                    _ => Ty::FutureWriter(payload),
                 })
             }
             "borrow" => {
@@ -663,6 +782,28 @@ pub fn canon_sig(params: &[Ty], result: Option<&Ty>, import: bool) -> CoreSig {
     CoreSig {
         params: flat,
         results,
+        indirect_params,
+        retptr,
+    }
+}
+
+/// The core signature of an *async-lowered* import (`[async-lower]<name>`): up to
+/// [`MAX_FLAT_ASYNC_PARAMS`] flat parameters (else one pointer), a result pointer if the
+/// function has a result, and a status `i32` as the only result.
+pub fn async_lower_sig(params: &[Ty], result: Option<&Ty>) -> CoreSig {
+    let mut flat: Vec<ValType> = Vec::new();
+    params.iter().for_each(|t| t.push_flat(&mut flat));
+    let indirect_params = flat.len() > MAX_FLAT_ASYNC_PARAMS;
+    if indirect_params {
+        flat = vec![ValType::I32];
+    }
+    let retptr = result.is_some();
+    if retptr {
+        flat.push(ValType::I32);
+    }
+    CoreSig {
+        params: flat,
+        results: vec![ValType::I32],
         indirect_params,
         retptr,
     }

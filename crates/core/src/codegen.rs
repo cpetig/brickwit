@@ -23,10 +23,50 @@
 //! imports `[resource-new]`, `[resource-rep]` and `[resource-drop]` from
 //! `[export]<iface>` and exports a no-op `<iface>#[dtor]<name>`. Exported borrow
 //! parameters of imported resources are dropped before the function returns.
+//!
+//! # Async (M6)
+//!
+//! Async exports are lifted *stackful*: the export is `[async-lift-stackful]<key>` and
+//! takes the flat parameters (or a pointer to spilled ones) and returns nothing. The
+//! result goes out through the `task.return` core import (module `[export]<iface>` or
+//! `$root`, field `[task-return]<func>`, parameters = the flattened result). `cm_return`
+//! lowers its value, calls `task.return` and exits the function (a trap-free `return`);
+//! `cm_task_return` calls `task.return` and keeps running, which is how a function hands
+//! out a stream and keeps feeding it. Falling off the end of a function without a result
+//! calls `task.return()` implicitly.
+//!
+//! Calls of async imports use the async lowering `[async-lower]<name>` (module = interface
+//! or `$root`): at most four flat parameters (else a pointer to spilled ones), a result
+//! pointer when there is a result, and the returned status is `(subtask << 4) | state`.
+//! A status below `RETURNED` (2) means the callee is still running: the call joins the
+//! subtask to a fresh waitable set (`[waitable-set-new]`, `[waitable-join]`), blocks in
+//! `[waitable-set-wait]` until its event arrives, then drops the subtask (`[subtask-drop]`)
+//! and the set. Each wait owns its set, so interleaved stackful tasks cannot steal events.
+//!
+//! Streams and futures are i32 handles. Their built-ins are named
+//! `[stream-new-<i>]<func>`, `[stream-read-<i>]<func>`, `[stream-write-<i>]<func>`,
+//! `[stream-cancel-read-<i>]`, `[stream-drop-readable-<i>]`, `[stream-drop-writable-<i>]`
+//! (and `[future-...]` likewise) where `<func>` is a function whose signature mentions the
+//! type and `<i>` its index among the stream/future types of that function (wit-component
+//! numbering). Reads and writes are non-blocking copies: a result of `BLOCKED`
+//! (`0xffffffff`) is awaited through a waitable set like a subtask, otherwise the result
+//! is `(progress << 4) | code` with code `COMPLETED` (0), `DROPPED` (1) or `CANCELLED` (2).
+//! The last items of a stream can arrive together with `DROPPED`, so every handle has an
+//! entry in a small "ended" byte table (lazily 4096 handles, global for others) and no
+//! further read is attempted once the end was seen (reading after the drop was reported
+//! traps). `cm_stream_for_each` is a read loop on that table; `cm_select` starts one read
+//! per branch, waits for the first event on a shared waitable set, runs that branch and
+//! cancels the other reads before leaving. `break`/`continue` compile to branches of
+//! `block $break { loop { block $continue { body } ... } }`; their depth is computed
+//! while generating the body.
+//!
+//! The module is generated twice: a dry run records which built-ins and helper functions
+//! the body needs, and the second run emits only those imports.
 
 use crate::ir::*;
-use crate::types::{align_to, canon_sig, record_layout};
-use std::collections::HashMap;
+use crate::types::{TypeTable, align_to, async_lower_sig, canon_sig, record_layout};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, DataSection, EntityType, ExportKind, ExportSection,
     Function as WasmFunc, FunctionSection, GlobalSection, GlobalType, ImportSection,
@@ -35,6 +75,10 @@ use wasm_encoder::{
 };
 
 const PAGE_SHIFT: i32 = 16;
+/// Result of an async-lowered stream/future operation that cannot finish yet.
+const BLOCKED: i32 = -1;
+/// Subtask state: the async-lowered call has returned.
+const SUBTASK_RETURNED: i32 = 2;
 /// First address of the static data (keeps 0 free as null).
 const DATA_START: u32 = 16;
 
@@ -48,6 +92,16 @@ struct Data {
 impl Data {
     fn here(&self) -> u32 {
         DATA_START + self.bytes.len() as u32
+    }
+
+    /// Reserves 8 zeroed bytes (4-aligned) and returns their address.
+    fn scratch(&mut self) -> u32 {
+        while !self.here().is_multiple_of(4) {
+            self.bytes.push(0);
+        }
+        let at = self.here();
+        self.bytes.extend_from_slice(&[0; 8]);
+        at
     }
 
     /// Address of the string cell for `s`.
@@ -83,10 +137,16 @@ fn val_type(ty: &Ty) -> ValType {
     }
 }
 
-fn internal_sig(sig: &Signature) -> (Vec<ValType>, Vec<ValType>) {
+/// Internal parameter and result types of a body. Async bodies return nothing: they
+/// hand their result to `task.return`.
+fn internal_sig(f: &Function) -> (Vec<ValType>, Vec<ValType>) {
     (
-        sig.params.iter().map(|(_, t)| val_type(t)).collect(),
-        sig.result.iter().map(val_type).collect(),
+        f.sig.params.iter().map(|(_, t)| val_type(t)).collect(),
+        if f.is_async {
+            Vec::new()
+        } else {
+            f.sig.result.iter().map(val_type).collect()
+        },
     )
 }
 
@@ -94,11 +154,122 @@ fn param_tys(sig: &Signature) -> Vec<Ty> {
     sig.params.iter().map(|(_, t)| t.clone()).collect()
 }
 
+/// The canonical built-ins a module imports besides the functions of the world (found by
+/// a dry run of code generation, see [`module`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Intr {
+    SetNew,
+    SetWait,
+    SetDrop,
+    Join,
+    SubtaskDrop,
+    /// An operation on the stream/future type with the given reader type key.
+    Op(Op, String),
+    /// `task.return` of the async function `funcs[i]`.
+    TaskReturn(usize),
+    /// Not an import: the module needs the `ended` table helpers.
+    Ended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Op {
+    New,
+    Read,
+    Write,
+    DropReadable,
+    DropWritable,
+    CancelRead,
+}
+
+/// Module, field and core signature of an intrinsic import.
+fn intr_spec(
+    i: &Intr,
+    funcs: &[Function],
+    types: &TypeTable,
+) -> (String, String, Vec<ValType>, Vec<ValType>) {
+    use ValType::{I32, I64};
+    let root =
+        |name: &str, p: Vec<ValType>, r: Vec<ValType>| ("$root".to_owned(), name.to_owned(), p, r);
+    match i {
+        Intr::SetNew => root("[waitable-set-new]", vec![], vec![I32]),
+        Intr::SetWait => root("[waitable-set-wait]", vec![I32, I32], vec![I32]),
+        Intr::SetDrop => root("[waitable-set-drop]", vec![I32], vec![]),
+        Intr::Join => root("[waitable-join]", vec![I32, I32], vec![]),
+        Intr::SubtaskDrop => root("[subtask-drop]", vec![I32], vec![]),
+        Intr::Op(op, key) => {
+            let a = &types.anchors[key];
+            let stream = key.starts_with("stream");
+            let n = if stream { 3 } else { 2 };
+            let (name, p, r) = match op {
+                Op::New => (&a.new, vec![], vec![I64]),
+                Op::Read => (&a.read, vec![I32; n], vec![I32]),
+                Op::Write => (&a.write, vec![I32; n], vec![I32]),
+                Op::DropReadable => (&a.drop_readable, vec![I32], vec![]),
+                Op::DropWritable => (&a.drop_writable, vec![I32], vec![]),
+                Op::CancelRead => (&a.cancel_read, vec![I32], vec![I32]),
+            };
+            (a.module.clone(), name.clone(), p, r)
+        }
+        Intr::Ended => unreachable!("not an import"),
+        Intr::TaskReturn(f) => {
+            let f = &funcs[*f];
+            let sig = canon_sig(
+                &f.sig.result.iter().cloned().collect::<Vec<_>>(),
+                None,
+                true,
+            );
+            (
+                format!("[export]{}", f.iface.as_deref().unwrap_or("$root")),
+                format!("[task-return]{}", f.name),
+                sig.params,
+                vec![],
+            )
+        }
+    }
+}
+
 /// Builds the core module for the given functions. `imports` is the world's import list
 /// (as indexed by [`Call::import`]); the ones with an unsupported signature are skipped.
-/// `resources` are the resources the module implements or uses.
-pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -> Vec<u8> {
-    let mut types = TypeSection::new();
+/// `resources` are the resources the module implements or uses, `types` holds the
+/// canonical built-ins of the world's stream and future types.
+///
+/// The set of canonical built-ins (`waitable-set.*`, stream and future operations) the
+/// bodies need is found by a dry run: the module is built once with placeholder indices
+/// while the lookups are recorded, then again with the real ones.
+pub fn module(
+    funcs: &[Function],
+    imports: &[FuncDecl],
+    resources: &Resources,
+    types: &TypeTable,
+) -> Vec<u8> {
+    let rec = RefCell::new(BTreeSet::new());
+    build(funcs, imports, resources, types, Intrinsics::Record(&rec));
+    let mut used = rec.into_inner();
+    for (i, f) in funcs.iter().enumerate() {
+        if f.is_async {
+            used.insert(Intr::TaskReturn(i));
+        }
+    }
+    build(funcs, imports, resources, types, Intrinsics::Final(&used))
+}
+
+/// How [`Ctx::intr`] resolves the built-ins.
+#[derive(Clone, Copy)]
+enum Intrinsics<'a> {
+    /// Dry run: record the requests, answer with index 0.
+    Record(&'a RefCell<BTreeSet<Intr>>),
+    /// The set of built-ins to import (in order, after the other imports).
+    Final(&'a BTreeSet<Intr>),
+}
+
+fn build(
+    funcs: &[Function],
+    imports: &[FuncDecl],
+    resources: &Resources,
+    types: &TypeTable,
+    intrinsics: Intrinsics,
+) -> Vec<u8> {
+    let mut types_section = TypeSection::new();
     let mut import_section = ImportSection::new();
     let mut functions = FunctionSection::new();
     let mut exports = ExportSection::new();
@@ -109,10 +280,20 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -
     let mut n_imports = 0;
     for (i, d) in imports.iter().enumerate() {
         let Ok(sig) = &d.sig else { continue };
-        let canon = canon_sig(&param_tys(sig), sig.result.as_ref(), true);
-        let ty = add_type(&mut types, canon.params, canon.results);
+        let (name, canon) = if d.is_async {
+            (
+                format!("[async-lower]{}", d.name),
+                async_lower_sig(&param_tys(sig), sig.result.as_ref()),
+            )
+        } else {
+            (
+                d.name.clone(),
+                canon_sig(&param_tys(sig), sig.result.as_ref(), true),
+            )
+        };
+        let ty = add_type(&mut types_section, canon.params, canon.results);
         let module = d.iface.as_deref().unwrap_or("$root");
-        import_section.import(module, &d.name, EntityType::Function(ty));
+        import_section.import(module, &name, EntityType::Function(ty));
         import_funcs[i] = Some(n_imports);
         n_imports += 1;
     }
@@ -120,7 +301,7 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -
     let mut res_fns: HashMap<String, ResFns> = HashMap::new();
     let mut intrinsic =
         |module: &str, name: String, params: Vec<ValType>, results: Vec<ValType>| {
-            let ty = add_type(&mut types, params, results);
+            let ty = add_type(&mut types_section, params, results);
             import_section.import(module, &name, EntityType::Function(ty));
             n_imports += 1;
             n_imports - 1
@@ -168,32 +349,53 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -
             },
         );
     }
+    // Canonical built-ins of async (see the module docs).
+    let mut intr_fns: HashMap<Intr, u32> = HashMap::new();
+    if let Intrinsics::Final(used) = intrinsics {
+        for i in used.iter().filter(|i| **i != Intr::Ended) {
+            let (module, name, p, r) = intr_spec(i, funcs, types);
+            let idx = intrinsic(&module, name, p, r);
+            intr_fns.insert(i.clone(), idx);
+        }
+    }
 
     // Function index space: imports, internal bodies, export wrappers, helpers.
     let needs_wrapper: Vec<bool> = funcs
         .iter()
         .map(|f| {
             let canon = canon_sig(&param_tys(&f.sig), f.sig.result.as_ref(), false);
-            let (p, r) = internal_sig(&f.sig);
-            canon.params != p || canon.results != r
+            let (p, r) = internal_sig(f);
+            f.is_async || canon.params != p || canon.results != r
         })
         .collect();
     let n_funcs = funcs.len() as u32;
     let n_wrappers = needs_wrapper.iter().filter(|w| **w).count() as u32;
     let realloc_idx = n_imports + n_funcs + n_wrappers;
+    let wait_idx = realloc_idx + 2 + resources.exported.len() as u32;
+    let has_wait = intr_fns.contains_key(&Intr::SetWait);
+    let ended_idx = wait_idx + if has_wait { 2 } else { 0 };
+    let has_ended = matches!(intrinsics, Intrinsics::Final(used) if used.contains(&Intr::Ended));
+    let mut data = Data::default();
+    let scratch = data.scratch();
     let ctx = Ctx {
         import_funcs: &import_funcs,
         imports,
         realloc: realloc_idx,
         str_eq: realloc_idx + 1,
+        wait_handle_idx: wait_idx,
+        wait_subtask_idx: wait_idx + 1,
+        ended_get_idx: ended_idx,
+        ended_set_idx: ended_idx + 1,
+        scratch,
         res: &res_fns,
+        intrinsics,
+        intr_fns: &intr_fns,
     };
-    let mut data = Data::default();
 
     for (i, f) in funcs.iter().enumerate() {
-        let (p, r) = internal_sig(&f.sig);
-        functions.function(add_type(&mut types, p, r));
-        code.function(&FuncGen::body(&ctx, &mut data, f).finish());
+        let (p, r) = internal_sig(f);
+        functions.function(add_type(&mut types_section, p, r));
+        code.function(&FuncGen::body(&ctx, &mut data, f, i).finish());
         if !needs_wrapper[i] {
             exports.export(&f.key, ExportKind::Func, n_imports + i as u32);
         }
@@ -203,20 +405,29 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -
         if !needs_wrapper[i] {
             continue;
         }
-        let canon = canon_sig(&param_tys(&f.sig), f.sig.result.as_ref(), false);
+        let canon = canon_sig(
+            &param_tys(&f.sig),
+            f.sig.result.as_ref().filter(|_| !f.is_async),
+            false,
+        );
         functions.function(add_type(
-            &mut types,
+            &mut types_section,
             canon.params.clone(),
             canon.results.clone(),
         ));
         code.function(&FuncGen::wrapper(&ctx, &mut data, f, &canon, n_imports + i as u32).finish());
-        exports.export(&f.key, ExportKind::Func, next_wrapper);
+        let export = if f.is_async {
+            format!("[async-lift-stackful]{}", f.key)
+        } else {
+            f.key.clone()
+        };
+        exports.export(&export, ExportKind::Func, next_wrapper);
         next_wrapper += 1;
     }
 
     // cabi_realloc(old_ptr, old_size, align, new_size) -> ptr
     functions.function(add_type(
-        &mut types,
+        &mut types_section,
         vec![ValType::I32; 4],
         vec![ValType::I32],
     ));
@@ -224,14 +435,14 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -
     code.function(&realloc());
     // str_eq(a, b) -> bool
     functions.function(add_type(
-        &mut types,
+        &mut types_section,
         vec![ValType::I32; 2],
         vec![ValType::I32],
     ));
     code.function(&str_eq());
     // `[dtor]` of every exported resource: nothing to clean up (the memory is a bump heap).
     for (i, (r, _)) in resources.exported.iter().enumerate() {
-        functions.function(add_type(&mut types, vec![ValType::I32], vec![]));
+        functions.function(add_type(&mut types_section, vec![ValType::I32], vec![]));
         let mut dtor = WasmFunc::new([]);
         dtor.instruction(&I::End);
         code.function(&dtor);
@@ -240,6 +451,27 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -
             ExportKind::Func,
             realloc_idx + 2 + i as u32,
         );
+    }
+    // Wait helpers (only when something may wait).
+    if has_wait {
+        functions.function(add_type(
+            &mut types_section,
+            vec![ValType::I32],
+            vec![ValType::I32],
+        ));
+        code.function(&wait_handle(&ctx));
+        functions.function(add_type(&mut types_section, vec![ValType::I32], vec![]));
+        code.function(&wait_subtask(&ctx));
+    }
+    if has_ended {
+        functions.function(add_type(
+            &mut types_section,
+            vec![ValType::I32],
+            vec![ValType::I32],
+        ));
+        code.function(&ended_get());
+        functions.function(add_type(&mut types_section, vec![ValType::I32; 2], vec![]));
+        code.function(&ended_set(realloc_idx));
     }
     exports.export("memory", ExportKind::Memory, 0);
 
@@ -261,6 +493,15 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -
         },
         &ConstExpr::i32_const(heap_start as i32),
     );
+    // global 1: address of the `ended` table (allocated on first use)
+    globals.global(
+        GlobalType {
+            val_type: ValType::I32,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i32_const(0),
+    );
     let mut data_section = DataSection::new();
     if !data.bytes.is_empty() {
         data_section.active(
@@ -272,7 +513,7 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -
 
     let mut module = Module::new();
     module
-        .section(&types)
+        .section(&types_section)
         .section(&import_section)
         .section(&functions)
         .section(&memories)
@@ -292,8 +533,223 @@ struct Ctx<'a> {
     imports: &'a [FuncDecl],
     realloc: u32,
     str_eq: u32,
+    /// `wait_handle(handle) -> payload`: blocks until the pending operation of a stream or
+    /// future end finished; `wait_subtask(subtask)`: until an async call returned.
+    wait_handle_idx: u32,
+    wait_subtask_idx: u32,
+    /// `ended_get(handle) -> bool` / `ended_set(handle, bool)`: see [`ended_get`].
+    ended_get_idx: u32,
+    ended_set_idx: u32,
+    /// Address of 8 bytes that `waitable-set.wait` writes its event to. Shared by all tasks
+    /// of the instance: the event is read right after the wait returns, with no suspension
+    /// point in between.
+    scratch: u32,
     /// The resource intrinsics by resource key.
     res: &'a HashMap<String, ResFns>,
+    intrinsics: Intrinsics<'a>,
+    intr_fns: &'a HashMap<Intr, u32>,
+}
+
+impl Ctx<'_> {
+    /// Core function index of a canonical built-in (recorded in the dry run).
+    fn intr(&self, i: Intr) -> u32 {
+        match self.intrinsics {
+            Intrinsics::Record(rec) => {
+                rec.borrow_mut().insert(i);
+                0
+            }
+            Intrinsics::Final(_) => *self
+                .intr_fns
+                .get(&i)
+                .unwrap_or_else(|| panic!("built-in {i:?} was not collected")),
+        }
+    }
+
+    /// Records (in the dry run) that something may wait: the wait helpers and the
+    /// built-ins they use are needed.
+    fn need_wait(&self) {
+        if let Intrinsics::Record(rec) = self.intrinsics {
+            rec.borrow_mut().extend([
+                Intr::SetNew,
+                Intr::SetWait,
+                Intr::SetDrop,
+                Intr::Join,
+                Intr::SubtaskDrop,
+            ]);
+        }
+    }
+
+    fn ended_get(&self) -> u32 {
+        self.need_ended();
+        self.ended_get_idx
+    }
+
+    fn ended_set(&self) -> u32 {
+        self.need_ended();
+        self.ended_set_idx
+    }
+
+    fn need_ended(&self) {
+        if let Intrinsics::Record(rec) = self.intrinsics {
+            rec.borrow_mut().insert(Intr::Ended);
+        }
+    }
+
+    fn wait_handle(&self) -> u32 {
+        self.need_wait();
+        self.wait_handle_idx
+    }
+
+    fn wait_subtask(&self) -> u32 {
+        self.need_wait();
+        self.wait_subtask_idx
+    }
+
+    fn op(&self, op: Op, ty: &Ty) -> u32 {
+        let key = ty.reader().expect("a stream or future end").key();
+        self.intr(Intr::Op(op, key))
+    }
+}
+
+/// Size of the `ended` table (handle indices below it are tracked).
+const ENDED_SLOTS: i32 = 4096;
+
+/// `ended_get(h) -> bool`. A stream or future end that was *notified* of the other end's
+/// drop (or a future that completed) must not be read or written again: the runtime
+/// traps. The runtime may report the last item together with the drop, so every
+/// operation records that in a byte table indexed by handle (the first `ENDED_SLOTS`
+/// handles), and later operations on the handle report "dropped" without calling the
+/// runtime. Entries are cleared when the handle is created or closed, the only ways an
+/// index can be reused (an ended handle cannot be passed on: lifting it traps).
+fn ended_get() -> WasmFunc {
+    let mut f = WasmFunc::new([]);
+    let ins = [
+        // untracked or no table yet: not ended
+        I::LocalGet(0),
+        I::I32Const(ENDED_SLOTS),
+        I::I32GeU,
+        I::GlobalGet(1),
+        I::I32Eqz,
+        I::I32Or,
+        I::If(BlockType::Result(ValType::I32)),
+        I::I32Const(0),
+        I::Else,
+        I::GlobalGet(1),
+        I::LocalGet(0),
+        I::I32Add,
+        I::I32Load8U(mem(0, 0)),
+        I::End,
+        I::End,
+    ];
+    for i in &ins {
+        f.instruction(i);
+    }
+    f
+}
+
+/// `ended_set(h, v)`, see [`ended_get`]; the table is allocated on first use.
+fn ended_set(realloc: u32) -> WasmFunc {
+    let mut f = WasmFunc::new([]);
+    let ins = [
+        I::LocalGet(0),
+        I::I32Const(ENDED_SLOTS),
+        I::I32GeU,
+        I::If(BlockType::Empty),
+        I::Return,
+        I::End,
+        I::GlobalGet(1),
+        I::I32Eqz,
+        I::If(BlockType::Empty),
+        I::LocalGet(1),
+        I::I32Eqz,
+        I::If(BlockType::Empty),
+        I::Return,
+        I::End,
+        I::I32Const(0),
+        I::I32Const(0),
+        I::I32Const(1),
+        I::I32Const(ENDED_SLOTS),
+        I::Call(realloc),
+        I::GlobalSet(1),
+        I::End,
+        I::GlobalGet(1),
+        I::LocalGet(0),
+        I::I32Add,
+        I::LocalGet(1),
+        I::I32Store8(mem(0, 0)),
+        I::End,
+    ];
+    for i in &ins {
+        f.instruction(i);
+    }
+    f
+}
+
+/// `wait_handle(h) -> payload`: waits (in a fresh waitable set, so concurrent tasks cannot
+/// take each other's events) for the pending read or write on `h`, returns its result.
+fn wait_handle(ctx: &Ctx) -> WasmFunc {
+    // param 0 h; local 1 set
+    let mut f = WasmFunc::new([(1, ValType::I32)]);
+    let ins = [
+        I::Call(ctx.intr(Intr::SetNew)),
+        I::LocalSet(1),
+        I::LocalGet(0),
+        I::LocalGet(1),
+        I::Call(ctx.intr(Intr::Join)),
+        I::LocalGet(1),
+        I::I32Const(ctx.scratch as i32),
+        I::Call(ctx.intr(Intr::SetWait)),
+        I::Drop,
+        I::LocalGet(0),
+        I::I32Const(0),
+        I::Call(ctx.intr(Intr::Join)),
+        I::LocalGet(1),
+        I::Call(ctx.intr(Intr::SetDrop)),
+        I::I32Const(ctx.scratch as i32),
+        I::I32Load(mem(4, 2)),
+        I::End,
+    ];
+    for i in &ins {
+        f.instruction(i);
+    }
+    f
+}
+
+/// `wait_subtask(h)`: waits until the async-lowered call `h` returned, then drops it.
+fn wait_subtask(ctx: &Ctx) -> WasmFunc {
+    // param 0 h; local 1 set
+    let mut f = WasmFunc::new([(1, ValType::I32)]);
+    let ins = [
+        I::Loop(BlockType::Empty),
+        I::Call(ctx.intr(Intr::SetNew)),
+        I::LocalSet(1),
+        I::LocalGet(0),
+        I::LocalGet(1),
+        I::Call(ctx.intr(Intr::Join)),
+        I::LocalGet(1),
+        I::I32Const(ctx.scratch as i32),
+        I::Call(ctx.intr(Intr::SetWait)),
+        I::Drop,
+        I::LocalGet(0),
+        I::I32Const(0),
+        I::Call(ctx.intr(Intr::Join)),
+        I::LocalGet(1),
+        I::Call(ctx.intr(Intr::SetDrop)),
+        // the event carries the subtask state: STARTING 0, STARTED 1, RETURNED 2, ...
+        I::I32Const(ctx.scratch as i32),
+        I::I32Load(mem(4, 2)),
+        I::I32Const(SUBTASK_RETURNED),
+        I::I32LtU,
+        I::BrIf(0),
+        I::End,
+        I::LocalGet(0),
+        I::Call(ctx.intr(Intr::SubtaskDrop)),
+        I::End,
+    ];
+    for i in &ins {
+        f.instruction(i);
+    }
+    f
 }
 
 /// Core function indices of a resource's intrinsics (`new` / `rep` only for exported ones).
@@ -359,10 +815,19 @@ struct FuncGen<'a> {
     /// `(parameter, [resource-drop] function)` of the borrowed handles of imported
     /// resources this function receives; they must be dropped before it returns.
     borrow_drops: Vec<(u32, u32)>,
+    /// Index of the function in the module's `funcs` (names its `task.return`).
+    index: usize,
+    /// The body is an async export (results go through `task.return`).
+    is_async: bool,
+    /// Async function without result: local that is 1 once `task.return` was called, so
+    /// that falling off the end returns implicitly only if it did not return yet.
+    returned: Option<u32>,
+    /// Enclosing loops: instruction indices of their `break` and `continue` blocks.
+    loops: Vec<(usize, usize)>,
 }
 
 impl<'a> FuncGen<'a> {
-    fn body(ctx: &'a Ctx<'a>, data: &'a mut Data, func: &'a Function) -> Self {
+    fn body(ctx: &'a Ctx<'a>, data: &'a mut Data, func: &'a Function, index: usize) -> Self {
         let mut g = FuncGen {
             ctx,
             data,
@@ -370,7 +835,11 @@ impl<'a> FuncGen<'a> {
             locals: func.locals.iter().map(val_type).collect(),
             n_params: func.sig.params.len() as u32,
             func: Some(func),
-            has_result: func.sig.result.is_some(),
+            has_result: !func.is_async && func.sig.result.is_some(),
+            index,
+            is_async: func.is_async,
+            returned: None,
+            loops: Vec::new(),
             borrow_drops: func
                 .sig
                 .params
@@ -392,11 +861,59 @@ impl<'a> FuncGen<'a> {
                 g.ins.push(I::LocalSet(g.n_params + i as u32));
             }
         }
+        if func.is_async && func.sig.result.is_none() {
+            g.returned = Some(g.temp(ValType::I32));
+        }
         g.stmts(&func.body);
-        if !g.has_result {
+        if func.is_async {
+            // falling off the end of a function without result returns implicitly
+            if let Some(flag) = g.returned {
+                g.ins
+                    .extend([I::LocalGet(flag), I::I32Eqz, I::If(BlockType::Empty)]);
+                g.task_return(None);
+                g.i(I::End);
+            }
+        } else if !g.has_result {
             g.drop_borrows();
         }
         g
+    }
+
+    /// `task.return`: hands the result to the caller; the function keeps running.
+    fn task_return(&mut self, value: Option<&Expr>) {
+        let saved = value.map(|v| {
+            self.expr(v);
+            let t = self.temp(val_type(&v.ty));
+            self.i(I::LocalSet(t));
+            t
+        });
+        self.drop_borrows();
+        if let Some(flag) = self.returned {
+            self.ins.extend([I::I32Const(1), I::LocalSet(flag)]);
+        }
+        if let (Some(v), Some(t)) = (value, saved) {
+            let spilled = canon_sig(std::slice::from_ref(&v.ty), None, true).indirect_params;
+            if spilled || v.ty.is_scalar() {
+                self.i(I::LocalGet(t));
+            } else {
+                self.load_flat(&v.ty, t, 0);
+            }
+        }
+        let idx = self.ctx.intr(Intr::TaskReturn(self.index));
+        self.i(I::Call(idx));
+    }
+
+    /// Relative branch depth to the block opened at instruction index `target`.
+    fn rel(&self, target: usize) -> u32 {
+        let mut open = 0i32;
+        for i in &self.ins[target..] {
+            match i {
+                I::Block(_) | I::Loop(_) | I::If(_) => open += 1,
+                I::End => open -= 1,
+                _ => {}
+            }
+        }
+        (open - 1) as u32
     }
 
     /// Drops the borrowed handles of imported resources (before a return).
@@ -424,6 +941,10 @@ impl<'a> FuncGen<'a> {
             func: None,
             has_result: false,
             borrow_drops: Vec::new(),
+            index: 0,
+            is_async: false,
+            returned: None,
+            loops: Vec::new(),
         };
         let tys = param_tys(&func.sig);
         if canon.indirect_params {
@@ -455,6 +976,7 @@ impl<'a> FuncGen<'a> {
         }
         g.ins.push(I::Call(target));
         if let Some(t) = &func.sig.result
+            && !func.is_async
             && !t.is_scalar()
             && !canon.retptr
         {
@@ -750,6 +1272,79 @@ impl<'a> FuncGen<'a> {
                 let idx = self.local_of(*id);
                 self.i(I::LocalSet(idx));
             }
+            StmtKind::Return(value) if self.is_async => {
+                self.task_return(value.as_ref());
+                self.i(I::Return);
+            }
+            StmtKind::TaskReturn(value) => self.task_return(value.as_ref()),
+            StmtKind::Discard(e) => {
+                self.expr(e);
+                self.i(I::Drop);
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                let (brk, cont) = *self.loops.last().expect("typeck checked the loop");
+                let d = self.rel(if matches!(s.kind, StmtKind::Break) {
+                    brk
+                } else {
+                    cont
+                });
+                self.i(I::Br(d));
+            }
+            StmtKind::HandleNew { ty, read, write } => {
+                let t = self.temp(ValType::I64);
+                let new = self.ctx.op(Op::New, ty);
+                self.i(I::Call(new));
+                self.i(I::LocalSet(t));
+                // the packed result: readable end in the low half, writable in the high
+                let (r, w) = (self.local_of(*read), self.local_of(*write));
+                self.ins.extend([
+                    I::LocalGet(t),
+                    I::I32WrapI64,
+                    I::LocalSet(r),
+                    I::LocalGet(t),
+                    I::I64Const(32),
+                    I::I64ShrU,
+                    I::I32WrapI64,
+                    I::LocalSet(w),
+                ]);
+                // the indices may be reused: forget what was known about them
+                let set = self.ctx.ended_set();
+                self.ins.extend([
+                    I::LocalGet(r),
+                    I::I32Const(0),
+                    I::Call(set),
+                    I::LocalGet(w),
+                    I::I32Const(0),
+                    I::Call(set),
+                ]);
+            }
+            StmtKind::FutureWrite { future, value } => {
+                let h = self.temp(ValType::I32);
+                self.expr(future);
+                self.i(I::LocalSet(h));
+                let ptr = value.as_ref().map(|v| self.item_ptr(v));
+                let r = self.copy_start(Op::Write, &future.ty, h, ptr);
+                self.copy_finish(r, h, &future.ty);
+            }
+            StmtKind::Close(h) => {
+                let t = self.temp(ValType::I32);
+                self.expr(h);
+                self.i(I::LocalSet(t));
+                let op = match h.ty {
+                    Ty::Stream(_) | Ty::Future(_) => Op::DropReadable,
+                    _ => Op::DropWritable,
+                };
+                let f = self.ctx.op(op, &h.ty);
+                self.ins.push(I::LocalGet(t));
+                self.i(I::Call(f));
+                let set = self.ctx.ended_set();
+                self.ins
+                    .extend([I::LocalGet(t), I::I32Const(0), I::Call(set)]);
+            }
+            StmtKind::StreamForEach { var, stream, body } => {
+                self.stream_for_each(*var, stream, body)
+            }
+            StmtKind::Select(branches) => self.select(branches),
             StmtKind::Return(value) => {
                 if let Some(v) = value {
                     self.expr(v);
@@ -799,13 +1394,14 @@ impl<'a> FuncGen<'a> {
                 self.i(I::End);
             }
             StmtKind::While { cond, body } => {
-                // block { loop { br_if 1 (!cond); body; br 0 } }
+                // block $break { loop { br_if $break (!cond); block $continue { body }; br 0 } }
                 self.i(I::Block(BlockType::Empty));
+                let brk = self.ins.len() - 1;
                 self.i(I::Loop(BlockType::Empty));
                 self.expr(cond);
                 self.i(I::I32Eqz);
                 self.i(I::BrIf(1));
-                self.stmts(body);
+                self.loop_body(brk, body);
                 self.i(I::Br(0));
                 self.i(I::End);
                 self.i(I::End);
@@ -824,6 +1420,7 @@ impl<'a> FuncGen<'a> {
                 self.i(I::I32Const(0));
                 self.i(I::LocalSet(idx));
                 self.i(I::Block(BlockType::Empty));
+                let brk = self.ins.len() - 1;
                 self.i(I::Loop(BlockType::Empty));
                 self.ins.extend([
                     I::LocalGet(idx),
@@ -838,7 +1435,7 @@ impl<'a> FuncGen<'a> {
                 }
                 let v = self.local_of(*var);
                 self.i(I::LocalSet(v));
-                self.stmts(body);
+                self.loop_body(brk, body);
                 self.ins.extend([
                     I::LocalGet(idx),
                     I::I32Const(1),
@@ -851,6 +1448,419 @@ impl<'a> FuncGen<'a> {
             }
             StmtKind::Match { value, cases, .. } => self.match_stmt(value, cases),
         }
+    }
+
+    /// A `block $continue { body }` inside the loop whose `break` block is `brk`.
+    fn loop_body(&mut self, brk: usize, body: &[Stmt]) {
+        self.i(I::Block(BlockType::Empty));
+        let cont = self.ins.len() - 1;
+        self.loops.push((brk, cont));
+        self.stmts(body);
+        self.loops.pop();
+        self.i(I::End);
+    }
+
+    // ---- streams and futures ----
+
+    /// Evaluates a stream/future item and returns a local holding the address of its
+    /// canonical memory form (memory values already are one; scalars are stored first).
+    fn item_ptr(&mut self, v: &Expr) -> u32 {
+        let p = self.temp(ValType::I32);
+        if v.ty.is_scalar() {
+            self.alloc(&v.ty);
+            self.i(I::LocalSet(p));
+            self.i(I::LocalGet(p));
+            self.expr(v);
+            self.store_scalar(&v.ty, 0);
+        } else {
+            self.expr(v);
+            self.i(I::LocalSet(p));
+        }
+        p
+    }
+
+    /// Starts an async-lowered `read` / `write` of one item on handle `h` (`buf`: address
+    /// of the item, none for unit payloads); the result (`BLOCKED` or the progress and
+    /// status) is in the returned local.
+    fn copy_start(&mut self, op: Op, ty: &Ty, h: u32, buf: Option<u32>) -> u32 {
+        let r = self.temp(ValType::I32);
+        // an end that was told the other end is gone is not touched again (see `ended_get`)
+        self.i(I::LocalGet(h));
+        let ended = self.ctx.ended_get();
+        self.ins.extend([
+            I::Call(ended),
+            I::If(BlockType::Empty),
+            I::I32Const(1),
+            I::LocalSet(r),
+        ]);
+        self.i(I::Else);
+        self.i(I::LocalGet(h));
+        match buf {
+            Some(b) => self.i(I::LocalGet(b)),
+            None => self.i(I::I32Const(0)),
+        }
+        if matches!(ty, Ty::Stream(_) | Ty::StreamWriter(_)) {
+            self.i(I::I32Const(1));
+        }
+        let f = self.ctx.op(op, ty);
+        self.i(I::Call(f));
+        self.i(I::LocalSet(r));
+        self.i(I::End);
+        r
+    }
+
+    /// Records that `h` must not be used again if the finished operation `r` says so: the
+    /// other end was dropped, or `future` is a future (which completes only once).
+    fn note_done(&mut self, r: u32, h: u32, future: bool) {
+        if !future {
+            self.ins.extend([
+                I::LocalGet(r),
+                I::I32Const(0xf),
+                I::I32And,
+                I::I32Const(1),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+            ]);
+        }
+        let set = self.ctx.ended_set();
+        self.ins
+            .extend([I::LocalGet(h), I::I32Const(1), I::Call(set)]);
+        if !future {
+            self.i(I::End);
+        }
+    }
+
+    /// If the operation started by [`Self::copy_start`] is `BLOCKED`, waits for it and
+    /// replaces the result in `r`.
+    fn copy_finish(&mut self, r: u32, h: u32, ty: &Ty) {
+        self.ins.extend([
+            I::LocalGet(r),
+            I::I32Const(BLOCKED),
+            I::I32Eq,
+            I::If(BlockType::Empty),
+        ]);
+        self.i(I::LocalGet(h));
+        let w = self.ctx.wait_handle();
+        self.ins.extend([I::Call(w), I::LocalSet(r), I::End]);
+        self.note_done(r, h, matches!(ty, Ty::Future(_) | Ty::FutureWriter(_)));
+    }
+
+    /// Pushes whether the finished operation `r` transferred an item: it completed (a
+    /// future reports no progress) or moved at least one item before the other end dropped.
+    fn transferred(&mut self, r: u32) {
+        self.ins.extend([
+            I::LocalGet(r),
+            I::I32Const(0xf),
+            I::I32And,
+            I::I32Eqz,
+            I::LocalGet(r),
+            I::I32Const(4),
+            I::I32ShrU,
+            I::I32Const(0),
+            I::I32Ne,
+            I::I32Or,
+        ]);
+    }
+
+    /// `cm_stream_read` / `cm_future_read`: `option<T>` (`bool` for unit payloads).
+    fn read_item(&mut self, handle: &Expr, result: &Ty) {
+        let h = self.temp(ValType::I32);
+        self.expr(handle);
+        self.i(I::LocalSet(h));
+        if handle.ty.payload().is_some() {
+            let layout = result.variant_layout().expect("an option");
+            let (opt, buf) = (self.temp(ValType::I32), self.temp(ValType::I32));
+            self.alloc(result);
+            self.i(I::LocalSet(opt));
+            self.ins.extend([
+                I::LocalGet(opt),
+                I::I32Const(layout.payload_offset as i32),
+                I::I32Add,
+                I::LocalSet(buf),
+            ]);
+            let r = self.copy_start(Op::Read, &handle.ty, h, Some(buf));
+            self.copy_finish(r, h, &handle.ty);
+            self.i(I::LocalGet(opt));
+            self.transferred(r);
+            self.i(I::I32Store8(mem(0, 0)));
+            self.i(I::LocalGet(opt));
+        } else {
+            let r = self.copy_start(Op::Read, &handle.ty, h, None);
+            self.copy_finish(r, h, &handle.ty);
+            self.transferred(r);
+        }
+    }
+
+    /// `cm_stream_write`: `bool`, false if the reader was dropped.
+    fn write_item(&mut self, stream: &Expr, value: Option<&Expr>) {
+        let h = self.temp(ValType::I32);
+        self.expr(stream);
+        self.i(I::LocalSet(h));
+        let ptr = value.map(|v| self.item_ptr(v));
+        let r = self.copy_start(Op::Write, &stream.ty, h, ptr);
+        self.copy_finish(r, h, &stream.ty);
+        self.transferred(r);
+    }
+
+    /// Allocates the buffer a stream item is read into (an item of a scalar type is
+    /// loaded right away, so one buffer serves all reads).
+    fn read_buffer(&mut self, payload: Option<&Ty>) -> Option<u32> {
+        let ty = payload?;
+        let b = self.temp(ValType::I32);
+        self.alloc(ty);
+        self.i(I::LocalSet(b));
+        Some(b)
+    }
+
+    /// Binds the item read into `buf` to the local of `var`.
+    fn bind_item(&mut self, var: Option<LocalId>, payload: Option<&Ty>, buf: Option<u32>) {
+        if let (Some(var), Some(t), Some(buf)) = (var, payload, buf) {
+            self.i(I::LocalGet(buf));
+            if t.is_scalar() {
+                self.load_scalar(t, 0);
+            }
+            let v = self.local_of(var);
+            self.i(I::LocalSet(v));
+        }
+    }
+
+    fn stream_for_each(&mut self, var: Option<LocalId>, stream: &Expr, body: &[Stmt]) {
+        let payload = stream.ty.payload().cloned();
+        let h = self.temp(ValType::I32);
+        self.expr(stream);
+        self.i(I::LocalSet(h));
+        let scalar = payload.as_ref().is_none_or(Ty::is_scalar);
+        let mut buf = if scalar {
+            self.read_buffer(payload.as_ref())
+        } else {
+            None
+        };
+        self.i(I::Block(BlockType::Empty));
+        let brk = self.ins.len() - 1;
+        self.i(I::Loop(BlockType::Empty));
+        if !scalar {
+            // items are kept by reference: a fresh buffer for each
+            buf = self.read_buffer(payload.as_ref());
+        }
+        let r = self.copy_start(Op::Read, &stream.ty, h, buf);
+        self.copy_finish(r, h, &stream.ty);
+        self.transferred(r);
+        self.i(I::I32Eqz);
+        self.i(I::BrIf(1));
+        self.bind_item(var, payload.as_ref(), buf);
+        self.loop_body(brk, body);
+        self.i(I::Br(0));
+        self.i(I::End);
+        self.i(I::End);
+    }
+
+    /// `cm_select`: see the block's documentation. Each branch keeps a read in flight on
+    /// its stream; one waitable set per wait collects the completions.
+    fn select(&mut self, branches: &[SelectBranch]) {
+        struct Br {
+            h: u32,
+            pending: u32,
+            buf: Option<u32>,
+            payload: Option<Ty>,
+        }
+        let mut bs = Vec::new();
+        for b in branches {
+            let h = self.temp(ValType::I32);
+            self.expr(&b.stream);
+            self.i(I::LocalSet(h));
+            let payload = b.stream.ty.payload().cloned();
+            let scalar = payload.as_ref().is_none_or(Ty::is_scalar);
+            let buf = if scalar {
+                self.read_buffer(payload.as_ref())
+            } else {
+                None
+            };
+            let pending = self.temp(ValType::I32);
+            bs.push(Br {
+                h,
+                pending,
+                buf,
+                payload,
+            });
+        }
+        let ready = self.temp(ValType::I32);
+        let tmp_r = self.temp(ValType::I32);
+        self.i(I::Block(BlockType::Empty));
+        let brk = self.ins.len() - 1;
+        self.i(I::Loop(BlockType::Empty));
+        let outer = self.ins.len() - 1;
+        self.ins.extend([I::I32Const(-1), I::LocalSet(ready)]);
+
+        // Phase 1: start a read on every idle stream; an immediate item is dispatched.
+        self.i(I::Block(BlockType::Empty));
+        let phase1 = self.ins.len() - 1;
+        for (i, b) in bs.iter_mut().enumerate() {
+            let scalar = b.payload.as_ref().is_none_or(Ty::is_scalar);
+            self.ins.extend([
+                I::LocalGet(b.h),
+                I::If(BlockType::Empty),
+                I::LocalGet(b.pending),
+                I::I32Eqz,
+                I::If(BlockType::Empty),
+            ]);
+            if !scalar {
+                b.buf = self.read_buffer(b.payload.as_ref());
+            }
+            let r = self.copy_start(Op::Read, &branches[i].stream.ty, b.h, b.buf);
+            self.ins.extend([
+                I::LocalGet(r),
+                I::I32Const(BLOCKED),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+                I::I32Const(1),
+                I::LocalSet(b.pending),
+                I::Else,
+            ]);
+            self.select_process(i, r, b.h, ready);
+            self.i(I::LocalGet(ready));
+            self.i(I::I32Const(-1));
+            self.i(I::I32Ne);
+            self.i(I::If(BlockType::Empty));
+            let d = self.rel(phase1);
+            self.i(I::Br(d));
+            self.i(I::End);
+            self.ins.extend([I::End, I::End, I::End]);
+        }
+        self.i(I::End);
+
+        // Phase 2: nothing ready yet; stop if every stream ended, else wait for one.
+        self.ins.extend([
+            I::LocalGet(ready),
+            I::I32Const(-1),
+            I::I32Eq,
+            I::If(BlockType::Empty),
+        ]);
+        self.i(I::I32Const(0));
+        for b in &bs {
+            self.ins.extend([I::LocalGet(b.h), I::I32Or]);
+        }
+        self.i(I::I32Eqz);
+        self.i(I::If(BlockType::Empty));
+        let d = self.rel(brk);
+        self.i(I::Br(d));
+        self.i(I::End);
+        self.ctx.need_wait();
+        let set = self.temp(ValType::I32);
+        let (set_new, join, wait, set_drop) = (
+            self.ctx.intr(Intr::SetNew),
+            self.ctx.intr(Intr::Join),
+            self.ctx.intr(Intr::SetWait),
+            self.ctx.intr(Intr::SetDrop),
+        );
+        self.ins.extend([I::Call(set_new), I::LocalSet(set)]);
+        for b in &bs {
+            self.ins.extend([
+                I::LocalGet(b.pending),
+                I::If(BlockType::Empty),
+                I::LocalGet(b.h),
+                I::LocalGet(set),
+                I::Call(join),
+                I::End,
+            ]);
+        }
+        let scratch = self.ctx.scratch as i32;
+        let (index, payload) = (self.temp(ValType::I32), self.temp(ValType::I32));
+        self.ins.extend([
+            I::LocalGet(set),
+            I::I32Const(scratch),
+            I::Call(wait),
+            I::Drop,
+            I::I32Const(scratch),
+            I::I32Load(mem(0, 2)),
+            I::LocalSet(index),
+            I::I32Const(scratch),
+            I::I32Load(mem(4, 2)),
+            I::LocalSet(payload),
+        ]);
+        for b in &bs {
+            self.ins.extend([
+                I::LocalGet(b.pending),
+                I::If(BlockType::Empty),
+                I::LocalGet(b.h),
+                I::I32Const(0),
+                I::Call(join),
+                I::End,
+            ]);
+        }
+        self.ins.extend([I::LocalGet(set), I::Call(set_drop)]);
+        for (i, b) in bs.iter().enumerate() {
+            self.ins.extend([
+                I::LocalGet(b.pending),
+                I::LocalGet(b.h),
+                I::LocalGet(index),
+                I::I32Eq,
+                I::I32And,
+                I::If(BlockType::Empty),
+                I::I32Const(0),
+                I::LocalSet(b.pending),
+                I::LocalGet(payload),
+                I::LocalSet(tmp_r),
+            ]);
+            self.select_process(i, tmp_r, b.h, ready);
+            self.i(I::End);
+        }
+        // a stream that only ended: look at the others again
+        self.ins.extend([
+            I::LocalGet(ready),
+            I::I32Const(-1),
+            I::I32Eq,
+            I::If(BlockType::Empty),
+        ]);
+        let d = self.rel(outer);
+        self.i(I::Br(d));
+        self.ins.extend([I::End, I::End]);
+
+        // Dispatch the ready branch.
+        for (i, (b, br)) in branches.iter().zip(&bs).enumerate() {
+            self.ins.extend([
+                I::LocalGet(ready),
+                I::I32Const(i as i32),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+            ]);
+            self.bind_item(b.var, br.payload.as_ref(), br.buf);
+            self.loop_body(brk, &b.body);
+            self.i(I::End);
+        }
+        self.i(I::Br(0));
+        self.i(I::End);
+        self.i(I::End);
+
+        // Leaving the select (break): cancel the reads still in flight.
+        for (b, br) in branches.iter().zip(&bs) {
+            self.ins
+                .extend([I::LocalGet(br.pending), I::If(BlockType::Empty)]);
+            self.i(I::LocalGet(br.h));
+            let cancel = self.ctx.op(Op::CancelRead, &b.stream.ty);
+            self.ins.extend([I::Call(cancel), I::Drop, I::End]);
+        }
+    }
+
+    /// A select branch finished a read with result `r`: it is ready if it transferred an
+    /// item, else its stream ended.
+    fn select_process(&mut self, i: usize, r: u32, h: u32, ready: u32) {
+        self.note_done(r, h, false);
+        // a stream that reported the drop (possibly together with a last item) is done
+        self.ins.extend([
+            I::LocalGet(r),
+            I::I32Const(0xf),
+            I::I32And,
+            I::I32Const(1),
+            I::I32Eq,
+            I::If(BlockType::Empty),
+            I::I32Const(0),
+            I::LocalSet(h),
+            I::End,
+        ]);
+        self.transferred(r);
+        self.i(I::If(BlockType::Empty));
+        self.ins
+            .extend([I::I32Const(i as i32), I::LocalSet(ready), I::End]);
     }
 
     /// Pushes `list.ptr + idx * size`.
@@ -910,7 +1920,11 @@ impl<'a> FuncGen<'a> {
             .as_ref()
             .expect("typeck rejects unsupported imports");
         let tys = param_tys(sig);
-        let canon = canon_sig(&tys, sig.result.as_ref(), true);
+        let canon = if decl.is_async {
+            async_lower_sig(&tys, sig.result.as_ref())
+        } else {
+            canon_sig(&tys, sig.result.as_ref(), true)
+        };
         if canon.indirect_params {
             let layout = record_layout(&tys);
             let p = self.temp(ValType::I32);
@@ -941,6 +1955,31 @@ impl<'a> FuncGen<'a> {
         };
         let idx = self.ctx.import_funcs[call.import].expect("typeck rejects unsupported imports");
         self.i(I::Call(idx));
+        if decl.is_async {
+            // status = subtask << 4 | state; unless it already returned, wait for it
+            let st = self.temp(ValType::I32);
+            self.ins.extend([
+                I::LocalSet(st),
+                I::LocalGet(st),
+                I::I32Const(0xf),
+                I::I32And,
+                I::I32Const(SUBTASK_RETURNED),
+                I::I32Ne,
+                I::If(BlockType::Empty),
+                I::LocalGet(st),
+                I::I32Const(4),
+                I::I32ShrU,
+                I::Call(self.ctx.wait_subtask()),
+                I::End,
+            ]);
+            if let (Some(t), Some(r)) = (&sig.result, retptr) {
+                self.i(I::LocalGet(r));
+                if t.is_scalar() {
+                    self.load_scalar(t, 0);
+                }
+            }
+            return;
+        }
         match (&sig.result, retptr) {
             (Some(_), Some(r)) => self.i(I::LocalGet(r)),
             (Some(t), None) if !t.is_scalar() => {
@@ -1007,13 +2046,19 @@ impl<'a> FuncGen<'a> {
                 self.i(I::I32Const(cell as i32));
             }
             ExprKind::TextJoin(a, b) => self.text_join(a, b),
-            ExprKind::TextLength(a) | ExprKind::ListLength(a) => {
+            ExprKind::TextLength(a) => {
                 self.expr(a);
                 self.i(I::I32Load(mem(4, 2)));
             }
+            ExprKind::ListLength(a) => {
+                self.expr(a);
+                self.i(I::I32Load(mem(4, 2)));
+            }
+            ExprKind::StreamWrite(stream, value) => self.write_item(stream, value.as_deref()),
+            ExprKind::StreamRead(h) | ExprKind::FutureRead(h) => self.read_item(h, &e.ty),
             ExprKind::ListNew(items) => self.list_new(&e.ty, items),
             ExprKind::ListGet(l, i) => {
-                let Ty::List(elem) = &l.ty else {
+                let (Ty::List(elem) | Ty::FixedList(elem, _)) = &l.ty else {
                     unreachable!()
                 };
                 let (lt, it, at) = (
@@ -1025,18 +2070,36 @@ impl<'a> FuncGen<'a> {
                 self.i(I::LocalSet(lt));
                 self.expr(i);
                 self.i(I::LocalSet(it));
-                // trap if idx >= len
-                self.ins.extend([
-                    I::LocalGet(it),
-                    I::LocalGet(lt),
-                    I::I32Load(mem(4, 2)),
-                    I::I32GeU,
-                    I::If(BlockType::Empty),
-                    I::Unreachable,
-                    I::End,
-                ]);
-                self.elem_addr(lt, it, elem.size_align().0);
-                self.i(I::LocalSet(at));
+                if let Ty::FixedList(_, n) = &l.ty {
+                    // trap if idx >= N; the elements follow the address directly
+                    self.ins.extend([
+                        I::LocalGet(it),
+                        I::I32Const(*n as i32),
+                        I::I32GeU,
+                        I::If(BlockType::Empty),
+                        I::Unreachable,
+                        I::End,
+                        I::LocalGet(lt),
+                        I::LocalGet(it),
+                        I::I32Const(elem.size_align().0 as i32),
+                        I::I32Mul,
+                        I::I32Add,
+                        I::LocalSet(at),
+                    ]);
+                } else {
+                    // trap if idx >= len
+                    self.ins.extend([
+                        I::LocalGet(it),
+                        I::LocalGet(lt),
+                        I::I32Load(mem(4, 2)),
+                        I::I32GeU,
+                        I::If(BlockType::Empty),
+                        I::Unreachable,
+                        I::End,
+                    ]);
+                    self.elem_addr(lt, it, elem.size_align().0);
+                    self.i(I::LocalSet(at));
+                }
                 self.load_val(elem, at, 0);
             }
             ExprKind::ListAppend(l, item) => self.list_append(l, item),
@@ -1192,6 +2255,18 @@ impl<'a> FuncGen<'a> {
     }
 
     fn list_new(&mut self, ty: &Ty, items: &[Expr]) {
+        if let Ty::FixedList(elem, _) = ty {
+            // the elements are the value: no (ptr, len) cell
+            let (size, _) = elem.size_align();
+            let buf = self.temp(ValType::I32);
+            self.alloc(ty);
+            self.i(I::LocalSet(buf));
+            for (i, it) in items.iter().enumerate() {
+                self.store_val(elem, buf, size * i as u32, |g| g.expr(it));
+            }
+            self.i(I::LocalGet(buf));
+            return;
+        }
         let Ty::List(elem) = ty else { unreachable!() };
         let (size, align) = elem.size_align();
         let (buf, n) = (self.temp(ValType::I32), self.temp(ValType::I32));

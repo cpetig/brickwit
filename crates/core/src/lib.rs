@@ -133,5 +133,10 @@ fn compile_workspaces_in(
         )));
     }
 
-    world.encode(codegen::module(&funcs, &world.imports, &resources))
+    world.encode(codegen::module(
+        &funcs,
+        &world.imports,
+        &resources,
+        &world.types,
+    ))
 }

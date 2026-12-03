@@ -269,7 +269,9 @@ pub fn call(id: &str, iface: Option<&str>, func: &str, args: Vec<Value>) -> Valu
 
 /// Chains statements with `next`.
 pub fn chain(mut stmts: Vec<Value>) -> Value {
-    let mut tail = stmts.pop().unwrap();
+    let Some(mut tail) = stmts.pop() else {
+        return Value::Null;
+    };
     while let Some(mut s) = stmts.pop() {
         s["next"] = json!({ "block": tail });
         tail = s;
@@ -380,4 +382,195 @@ pub fn ok_(v: Option<Val>) -> Val {
 }
 pub fn err_(v: Option<Val>) -> Val {
     Val::Result(Err(v.map(Box::new)))
+}
+
+// ---- running async components ----
+
+/// An engine with the component-model async features the generated components use.
+pub fn async_engine() -> Engine {
+    let mut config = wasmtime::Config::new();
+    config.wasm_component_model_async(true);
+    config.wasm_component_model_async_stackful(true);
+    config.wasm_component_model_more_async_builtins(true);
+    config.wasm_component_model_fixed_length_lists(true);
+    Engine::new(&config).expect("engine")
+}
+
+pub fn ainstantiate(bytes: &[u8], setup: impl FnOnce(&mut Linker<Log>)) -> Rt {
+    let engine = async_engine();
+    let component = Component::new(&engine, bytes).expect("generated component is valid");
+    let mut linker = Linker::new(&engine);
+    setup(&mut linker);
+    let mut store = Store::new(&engine, Log::new());
+    let instance = futures::executor::block_on(linker.instantiate_async(&mut store, &component))
+        .expect("instantiates");
+    Rt { store, instance }
+}
+
+impl Rt {
+    fn export_func(&mut self, path: &str) -> wasmtime::component::Func {
+        match path.split_once('#') {
+            Some((iface, name)) => {
+                let i = self
+                    .instance
+                    .get_export_index(&mut self.store, None, iface)
+                    .expect("interface export");
+                let f = self
+                    .instance
+                    .get_export_index(&mut self.store, Some(&i), name)
+                    .expect("function export");
+                self.instance.get_func(&mut self.store, f).unwrap()
+            }
+            None => self
+                .instance
+                .get_func(&mut self.store, path)
+                .unwrap_or_else(|| panic!("no export {path}")),
+        }
+    }
+
+    /// Calls an (async or sync) export to completion.
+    pub fn acall(&mut self, path: &str, args: &[Val]) -> wasmtime::Result<Option<Val>> {
+        let func = self.export_func(path);
+        let n = func.ty(&self.store).results().len();
+        let mut results = vec![Val::Bool(false); n];
+        futures::executor::block_on(func.call_async(&mut self.store, args, &mut results))?;
+        Ok(results.pop())
+    }
+
+    pub fn aok(&mut self, path: &str, args: &[Val]) -> Val {
+        self.acall(path, args)
+            .unwrap_or_else(|e| panic!("{path} failed: {e:?}"))
+            .expect("a result")
+    }
+}
+
+// ---- M6 block builders ----
+
+fn varf(id: &str) -> Value {
+    json!({ "id": id })
+}
+pub fn task_ret(id: &str, v: Option<Value>) -> Value {
+    bk(
+        "cm_task_return",
+        id,
+        Value::Null,
+        v.map(|v| vec![("VALUE", v)]).unwrap_or_default(),
+        Value::Null,
+    )
+}
+pub fn discard(id: &str, v: Value) -> Value {
+    bk(
+        "cm_discard",
+        id,
+        Value::Null,
+        vec![("VALUE", v)],
+        Value::Null,
+    )
+}
+pub fn flow(id: &str, kind: &str) -> Value {
+    bk(
+        "controls_flow_statements",
+        id,
+        json!({ "FLOW": kind }),
+        vec![],
+        Value::Null,
+    )
+}
+/// `cm_stream_new` / `cm_future_new` (`ty` is the reader type key).
+pub fn handle_new(id: &str, ty: &str, read: &str, write: &str) -> Value {
+    let block = if ty.starts_with("stream") {
+        "cm_stream_new"
+    } else {
+        "cm_future_new"
+    };
+    bk(
+        block,
+        id,
+        json!({ "READ": varf(read), "WRITE": varf(write) }),
+        vec![],
+        json!({ "type": ty }),
+    )
+}
+pub fn swrite(id: &str, stream: Value, v: Option<Value>) -> Value {
+    let mut ins = vec![("STREAM", stream)];
+    ins.extend(v.map(|v| ("VALUE", v)));
+    bk("cm_stream_write", id, Value::Null, ins, Value::Null)
+}
+pub fn sread(id: &str, stream: Value) -> Value {
+    bk(
+        "cm_stream_read",
+        id,
+        Value::Null,
+        vec![("STREAM", stream)],
+        Value::Null,
+    )
+}
+pub fn sforeach(id: &str, var: Option<&str>, stream: Value, body: Value) -> Value {
+    let fields = var
+        .map(|v| json!({ "VAR": varf(v) }))
+        .unwrap_or(Value::Null);
+    bk(
+        "cm_stream_for_each",
+        id,
+        fields,
+        vec![("STREAM", stream), ("DO", body)],
+        Value::Null,
+    )
+}
+pub fn fwrite(id: &str, future: Value, v: Option<Value>) -> Value {
+    let mut ins = vec![("FUTURE", future)];
+    ins.extend(v.map(|v| ("VALUE", v)));
+    bk("cm_future_write", id, Value::Null, ins, Value::Null)
+}
+pub fn fread(id: &str, future: Value) -> Value {
+    bk(
+        "cm_future_read",
+        id,
+        Value::Null,
+        vec![("FUTURE", future)],
+        Value::Null,
+    )
+}
+pub fn close(id: &str, h: Value) -> Value {
+    bk(
+        "cm_close",
+        id,
+        Value::Null,
+        vec![("HANDLE", h)],
+        Value::Null,
+    )
+}
+/// `branches`: (stream, bound variable, body).
+pub fn select(id: &str, branches: Vec<(Value, Option<&str>, Value)>) -> Value {
+    let listed: Vec<Value> = branches
+        .iter()
+        .map(|(_, v, _)| json!({ "var": v }))
+        .collect();
+    let mut b = bk(
+        "cm_select",
+        id,
+        Value::Null,
+        vec![],
+        json!({ "branches": listed }),
+    );
+    for (i, (s, _, body)) in branches.into_iter().enumerate() {
+        b["inputs"][format!("STREAM{i}")] = json!({ "block": s });
+        b["inputs"][format!("DO{i}")] = json!({ "block": body });
+    }
+    b
+}
+/// An `option`/`stream` etc. `cm_match` is `matchb`; this is `cm_list_create`'s sibling for
+/// `cm_list_get` of a constant index.
+pub fn some_of(id: &str, ty: &str, v: Value) -> Value {
+    variant(id, ty, "some", Some(v))
+}
+
+impl Rt {
+    /// Calls an async export without a result.
+    pub fn aok_unit(&mut self, path: &str) {
+        let r = self
+            .acall(path, &[])
+            .unwrap_or_else(|e| panic!("{path} failed: {e:?}"));
+        assert!(r.is_none());
+    }
 }

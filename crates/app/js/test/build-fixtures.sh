@@ -21,3 +21,11 @@ for w in exporter user cellmake cellread; do
   wasm-tools component new res.core.wasm -o res-$w.wasm
   rm res.core.wasm
 done
+# M6 async fixtures (hand-written WAT components using the component-model async built-ins; plain `wasm-tools parse`):
+# async-ticker: `ticker: async func(n: u32) -> stream<u32>` (stackful, task.return then writes n items) and `add`;
+# async-ticker-tuple / -unit: the same ticker over stream<tuple<u32,u32>> / stream (chunk shapes);
+# async-consumer-unit: the consumer over unit streams (counts items; host-made unit items must be `null`).
+# async-consumer: imports `src: async func(n: u32) -> stream<u32>`, exports `consume(stream<u32>)` and `sumsrc(n)` (async_test).
+for f in async-ticker async-ticker-tuple async-ticker-unit async-consumer async-consumer-unit; do
+  wasm-tools parse $f.wat -o $f.wasm
+done

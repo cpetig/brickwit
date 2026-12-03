@@ -163,7 +163,16 @@ impl Designed {
                 d
             })
             .collect();
-        let types = world.types.clone();
+        // The cell imports what the designed world exports: the built-ins of the streams and
+        // futures of exported functions become imports (module without `[export]`).
+        let mut types = world.types.clone();
+        types.anchors.retain(|_, a| a.exported);
+        for a in types.anchors.values_mut() {
+            a.exported = false;
+            if let Some(m) = a.module.strip_prefix("[export]") {
+                a.module = m.to_owned();
+            }
+        }
         let resources = Resources {
             exported: Vec::new(),
             imported: world
@@ -329,6 +338,7 @@ fn prepare(project: &Project, d: &Designed, pos: usize, memo: &mut Memo) -> Resu
             name: format!("{CELL_IMPORT_PREFIX}{rname}"),
             kind: FuncKind::Freestanding,
             resource: None,
+            is_async: false,
             sig: Ok(Signature {
                 params: Vec::new(),
                 result: Some(ty.clone()),
@@ -341,6 +351,7 @@ fn prepare(project: &Project, d: &Designed, pos: usize, memo: &mut Memo) -> Resu
         name: ASSERT_IMPORT.to_owned(),
         kind: FuncKind::Freestanding,
         resource: None,
+        is_async: false,
         sig: Ok(Signature {
             params: vec![("msg".to_owned(), Ty::String)],
             result: None,
@@ -461,6 +472,23 @@ impl WorldBuilder<'_> {
                 let types = ts.iter().map(|t| self.ty(t)).collect::<Result<Vec<_>>>()?;
                 anon(self, TypeDefKind::Tuple(Tuple { types }))
             }
+            Ty::FixedList(t, n) => {
+                let t = self.ty(t)?;
+                anon(self, TypeDefKind::FixedLengthList(t, *n))
+            }
+            Ty::Stream(t) => {
+                let t = t.as_deref().map(|t| self.ty(t)).transpose()?;
+                anon(self, TypeDefKind::Stream(t))
+            }
+            Ty::Future(t) => {
+                let t = t.as_deref().map(|t| self.ty(t)).transpose()?;
+                anon(self, TypeDefKind::Future(t))
+            }
+            Ty::StreamWriter(_) | Ty::FutureWriter(_) => {
+                return Err(CompileError::new(
+                    "stream and future writers cannot cross the component boundary",
+                ));
+            }
             Ty::Named(n) => self.alias(&n.key, &n.name)?,
             Ty::Resource(r) => {
                 let alias = self.alias(&r.key, &r.name)?;
@@ -516,7 +544,7 @@ impl WorldBuilder<'_> {
         Ok(alias)
     }
 
-    fn function(&mut self, name: &str, sig: &Signature) -> Result<WitFunction> {
+    fn function(&mut self, name: &str, sig: &Signature, is_async: bool) -> Result<WitFunction> {
         let mut params = Vec::new();
         for (n, t) in &sig.params {
             params.push(Param {
@@ -528,7 +556,11 @@ impl WorldBuilder<'_> {
         let result = sig.result.as_ref().map(|t| self.ty(t)).transpose()?;
         Ok(WitFunction {
             name: name.to_owned(),
-            kind: FunctionKind::Freestanding,
+            kind: if is_async {
+                FunctionKind::AsyncFreestanding
+            } else {
+                FunctionKind::Freestanding
+            },
             params,
             result,
             docs: Docs::default(),
@@ -616,10 +648,13 @@ fn build_world(d: &mut Designed, p: &Prepared) -> Result<(WorldId, PackageId)> {
     let mut funcs = Vec::new();
     for decl in p.imports.iter().filter(|d| d.iface.is_none()) {
         if let Ok(sig) = &decl.sig {
-            funcs.push((decl.name.clone(), b.function(&decl.name, sig)?));
+            funcs.push((
+                decl.name.clone(),
+                b.function(&decl.name, sig, decl.is_async)?,
+            ));
         }
     }
-    let run = b.function("run", &p.function.sig)?;
+    let run = b.function("run", &p.function.sig, p.function.is_async)?;
     // Type aliases go before the functions using them.
     imports.extend(std::mem::take(&mut b.items));
     for (name, f) in funcs {
@@ -675,6 +710,12 @@ pub fn compile_cell(project: &Project, cell_id: &str) -> Result<Vec<u8>> {
     let mut d = Designed::load(project)?;
     let p = prepare(project, &d, pos, &mut Memo::new())?;
     let (id, _) = build_world(&mut d, &p)?;
-    let core = codegen::module(std::slice::from_ref(&p.function), &p.imports, &d.resources);
-    World::new(&d.resolve, id)?.encode(core)
+    let world = World::new(&d.resolve, id)?;
+    let core = codegen::module(
+        std::slice::from_ref(&p.function),
+        &p.imports,
+        &d.resources,
+        &world.types,
+    );
+    world.encode(core)
 }

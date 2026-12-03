@@ -2,6 +2,7 @@
 // Inputs are positional (ITEM0.., FIELD0.., DO0..) and every block that depends on a type stores
 // its type key in `extraState.type` (see docs/m3-spec.md).
 import * as Blockly from 'blockly';
+import { loops } from 'blockly/blocks';
 import { parseType } from './values.js';
 
 /** Named type table (Analysis.types) and suggested variable types (Analysis.variable_types). */
@@ -10,6 +11,9 @@ export function setTypeInfo(types, variableTypes) {
   typeInfo.types = types || {};
   typeInfo.variableTypes = variableTypes || [];
 }
+
+/** Colour of the async blocks (streams, futures, select). */
+export const ASYNC_HUE = 300;
 
 export function hue(name) {
   let h = 0;
@@ -25,7 +29,9 @@ export function typeLabel(key) {
 function label(a) {
   switch (a.k) {
     case 'prim': return a.n;
-    case 'list': case 'option': case 'borrow': return `${a.k}<${label(a.t)}>`;
+    case 'list': return a.n === undefined ? `list<${label(a.t)}>` : `list<${label(a.t)}, ${a.n}>`;
+    case 'option': case 'borrow': return `${a.k}<${label(a.t)}>`;
+    case 'stream': case 'future': case 'stream-writer': case 'future-writer': return a.t ? `${a.k}<${label(a.t)}>` : a.k;
     case 'tuple': return `tuple<${a.ts.map(label).join(', ')}>`;
     case 'result': return a.ok || a.err ? `result<${a.ok ? label(a.ok) : '_'}${a.err ? ', ' + label(a.err) : ''}>` : 'result';
     default: return typeInfo.types[a.key]?.name ?? a.key.split('#').pop();
@@ -36,12 +42,15 @@ export function keyOf(a) {
   switch (a.k) {
     case 'prim': return a.n;
     case 'named': return a.key;
-    case 'list': case 'option': case 'borrow': return `${a.k}<${keyOf(a.t)}>`;
+    case 'list': return a.n === undefined ? `list<${keyOf(a.t)}>` : `list<${keyOf(a.t)}, ${a.n}>`;
+    case 'option': case 'borrow': return `${a.k}<${keyOf(a.t)}>`;
+    case 'stream': case 'future': case 'stream-writer': case 'future-writer': return a.t ? `${a.k}<${keyOf(a.t)}>` : a.k;
     case 'tuple': return `tuple<${a.ts.map(keyOf).join(', ')}>`;
     default: return a.ok || a.err ? `result<${a.ok ? keyOf(a.ok) : '_'}${a.err ? ', ' + keyOf(a.err) : ''}>` : 'result';
   }
 }
 function typeColour(key) {
+  if (/^(stream|future)/.test(key)) return ASYNC_HUE;
   if (key.startsWith('list<')) return 260;
   if (key.startsWith('tuple<')) return 200;
   if (key.startsWith('option<') || key.startsWith('result')) return 40;
@@ -97,9 +106,9 @@ function warn(block, msg) { block.setWarningText(msg || null); }
  * Dropdown that changes the block's `type_` through `block.setType_`. `filter` selects the suggested type keys
  * from the variable types; "other..." asks for a free-form key (validated by core on build).
  */
-function typePicker(block, filter) {
+function typePicker(block, filter, extra = () => []) {
   const f = new Blockly.FieldDropdown(() => {
-    const keys = new Set([block.type_, ...typeInfo.variableTypes.filter(filter)]);
+    const keys = new Set([block.type_, ...typeInfo.variableTypes.filter(filter), ...extra()]);
     return [...keys].map((k) => [typeLabel(k), k]).concat([['other…', '__other__']]);
   }, (v) => {
     if (v === '__other__') {
@@ -560,3 +569,191 @@ resourceBlock('cm_resource_set_state', (b, n) => {
   }
   b.setTooltip(`Replace the state held by a ${n} handle. All references to the handle see the new state.`);
 }, { exportedOnly: true });
+
+// ---- async (M6): streams, futures, select ---------------------------------------------------------
+// Types are keys like `stream<u32>`, `stream` (unit), `future<string>`. The readable end is what WIT signatures
+// carry (`stream<T>`); `new stream` creates both ends into two typed variables (`stream<T>`, `stream-writer<T>`).
+const isStreamKey = (k) => /^stream(<|$)/.test(k);
+const isFutureKey = (k) => /^future(<|$)/.test(k);
+const writerKey = (k) => k.replace(/^(stream|future)/, '$1-writer');
+const ASYNC_TIP = ' Only allowed in async functions (it may wait).';
+
+// Break/continue also work inside our loops (Blockly's check only knows its own).
+for (const t of ['cm_for_each', 'cm_stream_for_each', 'cm_select']) loops.loopTypes.add(t);
+
+/** `new stream<T>` / `new future<T>`: creates both ends into the typed variables READ and WRITE. */
+function newHandleBlock(name, kind) {
+  Blockly.Blocks[name] = {
+    init() {
+      this.type_ = kind === 'stream' ? 'stream<u32>' : 'future<u32>';
+      this.setPreviousStatement(true, null);
+      this.setNextStatement(true, null);
+      this.setColour(ASYNC_HUE);
+      this.shape_();
+    },
+    saveExtraState() { return { type: this.type_ }; },
+    loadExtraState(s) { this.type_ = s.type ?? this.type_; this.shape_(); },
+    setType_(t) { this.type_ = t; this.shape_(); },
+    shape_() {
+      if (this.getInput('HEAD')) this.removeInput('HEAD');
+      const ok = kind === 'stream' ? isStreamKey(this.type_) : isFutureKey(this.type_);
+      warn(this, ok ? null : `not a ${kind} type: ${this.type_}`);
+      const inp = this.appendDummyInput('HEAD').appendField('new').appendField(typePicker(this, kind === 'stream' ? isStreamKey : isFutureKey, () => [kind, ...typeInfo.variableTypes.filter((t) => /^[a-z0-9]+$/.test(t)).map((t) => `${kind}<${t}>`)]), 'TYPE');
+      this.getField('TYPE').setValue(this.type_);
+      const w = writerKey(this.type_);
+      // Typed variables; a fresh field creates its variable lazily (a null name picks a unique one).
+      inp.appendField('read end').appendField(new Blockly.FieldVariable(null, null, [this.type_], this.type_), 'READ');
+      inp.appendField('write end').appendField(new Blockly.FieldVariable(null, null, [w], w), 'WRITE');
+      this.setTooltip(`Create a ${this.type_}: the reader goes into the first variable, the writer (${w}) into the second.`);
+    },
+  };
+}
+newHandleBlock('cm_stream_new', 'stream');
+newHandleBlock('cm_future_new', 'future');
+
+/** A block with value inputs (name, label) and an optional output / statement shape. */
+function simpleBlock(name, { inputs, output = false, tip, colour = ASYNC_HUE, inline = true }) {
+  Blockly.Blocks[name] = {
+    init() {
+      inputs.forEach(([n, label], i) => {
+        const inp = this.appendValueInput(n);
+        if (label) inp.appendField(label);
+        if (i > 0) inp.setAlign(Blockly.inputs.Align.RIGHT);
+      });
+      this.setInputsInline(inline);
+      if (output) this.setOutput(true, null);
+      else { this.setPreviousStatement(true, null); this.setNextStatement(true, null); }
+      this.setColour(colour);
+      this.setTooltip(tip);
+    },
+  };
+}
+simpleBlock('cm_stream_write', {
+  inputs: [['STREAM', 'write to stream writer'], ['VALUE', 'item']],
+  output: true,
+  tip: 'Write one item (waits until the reader takes it). true, or false if the reader was dropped. For a unit stream leave the item empty.' + ASYNC_TIP,
+});
+simpleBlock('cm_stream_read', {
+  inputs: [['STREAM', 'read from stream']],
+  output: true,
+  tip: 'Read one item (waits). Result: option<T> (none = the stream ended); for a unit stream a bool (false = ended).' + ASYNC_TIP,
+});
+simpleBlock('cm_future_write', {
+  inputs: [['FUTURE', 'write to future writer'], ['VALUE', 'value']],
+  tip: 'Resolve the future with a value (waits for the reader). For a unit future leave the value empty.' + ASYNC_TIP,
+});
+simpleBlock('cm_future_read', {
+  inputs: [['FUTURE', 'read future']],
+  output: true,
+  tip: 'Wait for the value of a future: option<T>, none if the writer was dropped.' + ASYNC_TIP,
+});
+simpleBlock('cm_close', {
+  inputs: [['HANDLE', 'close']],
+  tip: 'Drop a stream or future end (reader or writer). The other side sees the stream end / the future dropped.',
+});
+simpleBlock('cm_discard', {
+  inputs: [['VALUE', 'discard']],
+  colour: 160,
+  tip: 'Evaluate a value (for example a call that returns something) and ignore it.',
+});
+
+Blockly.Blocks['cm_stream_for_each'] = {
+  init() {
+    this.appendValueInput('STREAM').appendField('for each').appendField(new Blockly.FieldVariable('item'), 'VAR').appendField('from stream');
+    this.appendStatementInput('DO').appendField('do');
+    this.setPreviousStatement(true, null);
+    this.setNextStatement(true, null);
+    this.setColour(ASYNC_HUE);
+    this.setTooltip('Read the stream item by item (waiting) and run the statements for each, until the stream ends. The variable must have the item type (ignored for a unit stream).' + ASYNC_TIP);
+  },
+};
+
+// select: wait for an item from any listed stream.
+const SELECT_ITEM = 'cm_select_item';
+Blockly.Blocks['cm_select_container'] = {
+  init() {
+    this.appendDummyInput().appendField('streams');
+    this.appendStatementInput('STACK');
+    this.setColour(ASYNC_HUE);
+    this.contextMenu = false;
+  },
+};
+Blockly.Blocks[SELECT_ITEM] = {
+  init() {
+    this.appendDummyInput().appendField('stream');
+    this.setPreviousStatement(true, null);
+    this.setNextStatement(true, null);
+    this.setColour(ASYNC_HUE);
+    this.contextMenu = false;
+  },
+};
+Blockly.Blocks['cm_select'] = {
+  init() {
+    this.branches_ = [{ var: null }, { var: null }];
+    this.setPreviousStatement(true, null);
+    this.setNextStatement(true, null);
+    this.setColour(ASYNC_HUE);
+    this.setMutator(new Blockly.icons.MutatorIcon([SELECT_ITEM], this));
+    this.shape_();
+  },
+  saveExtraState() {
+    return { branches: this.branches_.map((_, i) => ({ var: this.getField('VAR' + i)?.getValue() || null })) };
+  },
+  loadExtraState(s) {
+    this.branches_ = (s.branches ?? []).map((b) => ({ var: b.var ?? null }));
+    this.shape_();
+  },
+  /** `kids[i]` = { stream, body }: blocks to re-attach to branch i. */
+  shape_(kids) {
+    const olds = [];
+    for (let i = 0; this.getInput('STREAM' + i); i++) {
+      olds.push({ stream: this.getInput('STREAM' + i).connection?.targetBlock() ?? null, body: this.getInput('DO' + i)?.connection?.targetBlock() ?? null });
+    }
+    for (const k of olds) { k.stream?.unplug(); k.body?.unplug(); }
+    for (let i = 0; i < olds.length; i++) { this.removeInput('STREAM' + i); if (this.getInput('DO' + i)) this.removeInput('DO' + i); }
+    kids ??= olds;
+    warn(this, this.branches_.length ? null : 'select needs at least one stream');
+    this.branches_.forEach((br, i) => {
+      // Pass the existing variable's name so the field binds to it instead of creating a stray variable.
+      const existing = br.var ? this.workspace.getVariableMap().getVariableById(br.var) : null;
+      const f = unserial(new Blockly.FieldVariable(existing ? existing.getName() : 'item', null, null, existing ? existing.getType() : ''));
+      const inp = this.appendValueInput('STREAM' + i).appendField(i === 0 ? 'select: wait for an item from' : 'or from');
+      attach(inp, kids[i]?.stream);
+      const d = this.appendStatementInput('DO' + i).appendField('then bind to').appendField(f, 'VAR' + i);
+      attach(d, kids[i]?.body);
+    });
+    this.setTooltip('Wait for an item from any listed stream; bind it to that branch\'s variable and run its statements. An ended stream leaves the set; the block ends when all have ended or on break. Use the mutator to add or remove streams.' + ASYNC_TIP);
+  },
+  decompose(ws) {
+    const container = ws.newBlock('cm_select_container');
+    container.initSvg();
+    let c = container.getInput('STACK').connection;
+    for (let i = 0; i < this.branches_.length; i++) {
+      const item = ws.newBlock(SELECT_ITEM);
+      item.initSvg();
+      c.connect(item.previousConnection);
+      c = item.nextConnection;
+    }
+    return container;
+  },
+  saveConnections(container) {
+    let i = 0;
+    for (let it = container.getInputTargetBlock('STACK'); it; it = it.nextConnection?.targetBlock()) it.branchIndex_ = i++;
+  },
+  compose(container) {
+    const olds = this.branches_.map((b, i) => ({
+      var: this.getField('VAR' + i)?.getValue() ?? b.var,
+      stream: this.getInput('STREAM' + i)?.connection?.targetBlock() ?? null,
+      body: this.getInput('DO' + i)?.connection?.targetBlock() ?? null,
+    }));
+    const branches = [];
+    const kids = [];
+    for (let it = container.getInputTargetBlock('STACK'); it; it = it.nextConnection?.targetBlock()) {
+      const old = it.branchIndex_ != null ? olds[it.branchIndex_] : null;
+      branches.push({ var: old?.var ?? null });
+      kids.push({ stream: old?.stream ?? null, body: old?.body ?? null });
+    }
+    this.branches_ = branches;
+    this.shape_(kids);
+  },
+};

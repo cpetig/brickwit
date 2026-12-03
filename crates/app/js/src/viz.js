@@ -163,6 +163,15 @@ function render(a, j, types, top) {
       }
       return jsonTree(j);
     }
+    case 'stream': {
+      // A stream result is stored as the array of its items.
+      if (!Array.isArray(j)) return jsonTree(j);
+      const w = el('div', 'viz-stream');
+      w.append(badge(`stream: ${j.length} item${j.length === 1 ? '' : 's'}`, 'ok'));
+      if (a.t) w.append(render({ k: 'list', t: a.t }, j, types, true));
+      return w;
+    }
+    case 'future': return a.t ? render(a.t, j, types, top) : badge('future resolved', 'ok');
     case 'option': {
       const w = el('span', 'viz-variant');
       if (j === null || j === undefined || (a.t.k === 'option' && j.tag === 'none')) { w.append(badge('none', 'none')); return w; }

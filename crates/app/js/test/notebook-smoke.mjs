@@ -22,9 +22,9 @@ await p.waitForSelector('.blocklySvg', { timeout: 20000 });
 await p.waitForSelector('#tabs .tab');
 await p.click('#view-test');
 await p.waitForSelector('.cell.code');
-check((await p.locator('.cell.md').count()) === 4 && (await p.locator('.cell.code').count()) === 8, 'demo notebook: 4 markdown + 8 code cells');
+check((await p.locator('.cell.md').count()) === 5 && (await p.locator('.cell.code').count()) === 10, 'demo notebook: 5 markdown + 10 code cells');
 check((await p.textContent('.cell.md h1')) === 'Test notebook', 'markdown rendered');
-check((await p.locator('.cell.code .status-notrun').count()) === 8, 'all cells not run');
+check((await p.locator('.cell.code .status-notrun').count()) === 10, 'all cells not run');
 
 // Workspaces inject lazily and get a toolbox with Component / Cells / Test categories.
 await p.waitForFunction(() => document.querySelectorAll('.cell-ws .blocklySvg').length >= 1, null, { timeout: 20000 });
@@ -48,7 +48,7 @@ await p.click('#nb-run-all');
 await idle();
 const outText = async (n) => (await (await byName(n)).locator('.cell-out').textContent()).trim();
 const status = async (n) => (await (await byName(n)).locator('.status').textContent()).trim();
-for (const n of ['sum', 'doubled', 'series', 'shape', 'checks', 'counter', 'counter-total', 'counter-check']) check((await status(n)) === 'ok', `${n}: ${await status(n)} ${await (await byName(n)).locator('.cell-msg').textContent()}`);
+for (const n of ['sum', 'doubled', 'series', 'shape', 'checks', 'counter', 'counter-total', 'counter-check', 'ticks', 'stream-sum']) check((await status(n)) === 'ok', `${n}: ${await status(n)} ${await (await byName(n)).locator('.cell-msg').textContent()}`);
 check((await outText('sum')) === '10', 'sum = 10');
 check((await outText('doubled')) === '20', 'doubled = 20 (cell ref)');
 check((await (await byName('series')).locator('.viz-chart canvas').count()) === 1, 'chart drawn for list<s32>');
@@ -56,11 +56,15 @@ check((await (await byName('series')).locator('.viz-table tbody tr').count()) ==
 check((await (await byName('shape')).locator('.badge').first().textContent()) === 'rect', 'variant badge');
 check((await outText('shape')).includes('x') && (await outText('shape')).includes('3'), 'variant payload record: ' + (await outText('shape')));
 check((await outText('checks')).includes('Hello, notebook!'), 'checks result string');
-check((await p.textContent('#nb-summary')).includes('tests: 2 passed, 0 failed'), 'summary: ' + (await p.textContent('#nb-summary')));
+check((await p.textContent('#nb-summary')).includes('tests: 3 passed, 0 failed'), 'summary: ' + (await p.textContent('#nb-summary')));
 // M5: a resource result is a badge; the later cells used the live counter (10 + 5 + 7 = 22).
 check((await (await byName('counter')).locator('.badge-resource').textContent()) === 'resource counter #1', 'resource badge: ' + (await outText('counter')));
 check((await outText('counter-total')) === '22', 'counter methods share the instance state: ' + (await outText('counter-total')));
 check(!(await (await byName('counter')).locator('.viz-stale').count()), 'live resource is not marked run again');
+// M6: a stream result is collected into a list (badge + table); a cell consumed a stream with `for each`.
+check((await (await byName('ticks')).locator('.viz-stream .badge').first().textContent()) === 'stream: 4 items', 'stream result badge: ' + (await outText('ticks')));
+check((await (await byName('ticks')).locator('.viz-table tbody tr').count()) === 4, 'stream items as table rows');
+check((await outText('stream-sum')) === '10', 'stream for each sums the ticker: ' + (await outText('stream-sum')));
 // Regression: lazily injecting cell workspaces (scrolling them into view) must not mark cells stale.
 for (const c of await p.locator('.cell').all()) { await c.scrollIntoViewIfNeeded(); await p.waitForTimeout(150); }
 await p.waitForTimeout(600); // past the 400 ms change debounce
@@ -82,7 +86,7 @@ check((await outText('sum')) === '14', 'sum = 14 after edit: ' + (await outText(
 check((await status('checks')) === 'assertion failed', 'checks fail: ' + (await status('checks')));
 check((await (await byName('checks')).locator('.cell-msg').textContent()).includes('sum of 1..4 is 10'), 'failure message shown');
 check((await (await byName('checks')).evaluate((e) => e.classList.contains('failed'))), 'cell marked red');
-check((await p.textContent('#nb-summary')).includes('tests: 1 passed, 1 failed'), 'summary shows failure: ' + (await p.textContent('#nb-summary')));
+check((await p.textContent('#nb-summary')).includes('tests: 2 passed, 1 failed'), 'summary shows failure: ' + (await p.textContent('#nb-summary')));
 
 // Persistence: outputs survive a reload (autosave), still fresh.
 await p.waitForTimeout(600);
@@ -123,7 +127,7 @@ check((await p.textContent('.cell.md h1')) === 'Edited', 'markdown edit');
 
 // Add / rename / delete.
 await p.click('#nb-add-code');
-check((await p.locator('.cell.code').count()) === 9, 'add code cell');
+check((await p.locator('.cell.code').count()) === 11, 'add code cell');
 const added = p.locator('.cell.code').last();
 await added.locator('input.cell-name').fill('Bad Name');
 await added.locator('input.cell-name').blur();
@@ -132,7 +136,7 @@ await added.locator('input.cell-name').fill('extra');
 await added.locator('input.cell-name').blur();
 check((await p.textContent('#nb-error')) === '', 'valid name accepted');
 await added.locator('button.delete').click();
-check((await p.locator('.cell.code').count()) === 8, 'delete cell');
+check((await p.locator('.cell.code').count()) === 10, 'delete cell');
 
 // Final state for the screenshot: restore the greeting and run all.
 await p.click('#view-design');
@@ -149,7 +153,7 @@ await p.click('#view-test');
 await p.waitForTimeout(800);
 await p.click('#nb-run-all');
 await idle();
-check((await p.textContent('#nb-summary')).includes('tests: 2 passed, 0 failed'), 'final summary: ' + (await p.textContent('#nb-summary')));
+check((await p.textContent('#nb-summary')).includes('tests: 3 passed, 0 failed'), 'final summary: ' + (await p.textContent('#nb-summary')));
 await (await byName('series')).scrollIntoViewIfNeeded();
 await p.waitForTimeout(500);
 if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT, fullPage: false });

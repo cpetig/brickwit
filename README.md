@@ -23,7 +23,9 @@ variant badges or JSON trees.
 > Status: early development. Done: M1 (block-to-component pipeline), M2
 > (WIT-driven toolbox, imports, multiple exports), M3 (all WIT value types
 > and composition with uploaded components), M4 (notebook-style Test view)
-> and M5 (resources, imported and exported). Next: WASI p3/async, debugging.
+> M5 (resources, imported and exported) and M6 (component-model async:
+> async functions, streams, futures, select; runs in Chrome via JSPI).
+> Next: debugging.
 > See [DESIGN.md](DESIGN.md).
 
 ## How it works

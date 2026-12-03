@@ -39,6 +39,11 @@ interface counters {
   }
 }
 
+interface ticks {
+  /// Returns a stream right away, then keeps writing 0, 1, ..., n-1 into it.
+  ticker: async func(n: u32) -> stream<u32>;
+}
+
 world demo {
   import dep:math/ops;
   export calc: func(a: s32, b: s32) -> s32;
@@ -48,6 +53,7 @@ world demo {
   export stats;
   export shapes;
   export counters;
+  export ticks;
 }
 ";
 
@@ -235,6 +241,49 @@ fn counter_workspaces(workspaces: &mut BTreeMap<String, Value>) {
     );
 }
 
+const TICKER: &str = "cm:demo/ticks#ticker";
+
+fn set_var(id: &str, v: Value) -> Value {
+    json!({"type": "variables_set", "fields": {"VAR": {"id": id}}, "inputs": {"VALUE": {"block": v}}})
+}
+
+/// The M6 part of the demo: `ticker(n)` returns a stream at once (`cm_task_return`) and keeps writing 0..n-1 into it.
+fn ticker_workspace(workspaces: &mut BTreeMap<String, Value>) {
+    // reader, writer = new stream<u32>; task-return reader; i = 0;
+    // while i < n { discard (write writer i); i = i + 1 }; close writer
+    let new_stream = json!({"type": "cm_stream_new", "extraState": {"type": "stream<u32>"},
+        "fields": {"READ": {"id": "v_rd"}, "WRITE": {"id": "v_wr"}}});
+    let task_return =
+        json!({"type": "cm_task_return", "inputs": {"VALUE": {"block": var_get("v_rd")}}});
+    let write = json!({"type": "cm_stream_write", "inputs": {
+        "STREAM": {"block": var_get("v_wr")}, "VALUE": {"block": var_get("v_i")}}});
+    let body = chain(vec![
+        json!({"type": "cm_discard", "inputs": {"VALUE": {"block": write}}}),
+        set_var("v_i", arith("ADD", var_get("v_i"), num(1))),
+    ]);
+    let looped = json!({"type": "controls_whileUntil", "fields": {"MODE": "WHILE"}, "inputs": {
+        "BOOL": {"block": compare("LT", var_get("v_i"), param("n"))}, "DO": {"block": body}}});
+    let close = json!({"type": "cm_close", "inputs": {"HANDLE": {"block": var_get("v_wr")}}});
+    let ticker = chain(vec![
+        new_stream,
+        task_return,
+        set_var("v_i", num(0)),
+        looped,
+        close,
+    ]);
+    workspaces.insert(
+        TICKER.into(),
+        workspace_vars(
+            function_block(TICKER, Some(ticker)),
+            &[
+                ("v_rd", "reader", "stream<u32>"),
+                ("v_wr", "writer", "stream-writer<u32>"),
+                ("v_i", "i", "u32"),
+            ],
+        ),
+    );
+}
+
 /// The initial demo project: `calc(a, b) = square(a) + b` (also logging `square(a)`).
 pub fn demo() -> Project {
     // calc(a, b): acc = new accumulator(b); acc.add(square(a)); t = acc.total(); log(t); drop acc; return t
@@ -273,6 +322,7 @@ pub fn demo() -> Project {
     );
     rich_workspaces(&mut workspaces);
     counter_workspaces(&mut workspaces);
+    ticker_workspace(&mut workspaces);
     Project {
         version: 1,
         sources: vec![
@@ -322,6 +372,21 @@ fn compare(op: &str, a: Value, b: Value) -> Value {
 
 fn assert_that(msg: &str, cond: Value) -> Value {
     json!({"type": "cm_assert", "fields": {"MSG": msg}, "inputs": {"COND": {"block": cond}}})
+}
+
+/// Like `cell_workspace`, with typed variables `(id, name, type)`.
+fn cell_workspace_vars(
+    body: Option<Value>,
+    value: Option<Value>,
+    vars: &[(&str, &str, &str)],
+) -> Value {
+    let mut w = cell_workspace(body, value);
+    w["variables"] = Value::Array(
+        vars.iter()
+            .map(|(id, name, ty)| json!({"id": id, "name": name, "type": ty}))
+            .collect(),
+    );
+    w
 }
 
 /// A cell workspace: `cm_cell` hat with statements (`body`) and the result expression.
@@ -406,6 +471,15 @@ pub fn demo_notebook() -> Notebook {
         assert_that("total is 10 + 5 + 7", compare("EQ", total.clone(), num(22))),
         assert_that("two additions", compare("EQ", count, num(2))),
     ]);
+    // Streams: the ticker's result is shown as the list of its items; a consumer cell sums a stream with `for each`.
+    let ticks = Some("cm:demo/ticks");
+    let stream_sum = chain(vec![
+        set_var("c_sum", num(0)),
+        json!({"type": "cm_stream_for_each", "fields": {"VAR": {"id": "c_x"}}, "inputs": {
+            "STREAM": {"block": cell_call(ticks, "ticker", vec![num(5)])},
+            "DO": {"block": set_var("c_sum", arith("ADD", var_get("c_sum"), var_get("c_x")))}}}),
+        assert_that("0+1+2+3+4 is 10", compare("EQ", var_get("c_sum"), num(10))),
+    ]);
     Notebook {
         cells: vec![
             md_cell(
@@ -440,6 +514,25 @@ pub fn demo_notebook() -> Notebook {
                 "c12",
                 "counter-check",
                 cell_workspace(Some(counter_checks), None),
+            ),
+            md_cell(
+                "c13",
+                "## Async streams\n\nThe exported `ticker` is an `async func` returning a `stream<u32>`; it is built from blocks with *return \
+                 (and keep running)*. A stream result is collected into a list. The second cell reads the stream with *for each ... from stream*.",
+            ),
+            code_cell(
+                "c14",
+                "ticks",
+                cell_workspace(None, Some(cell_call(ticks, "ticker", vec![num(4)]))),
+            ),
+            code_cell(
+                "c15",
+                "stream-sum",
+                cell_workspace_vars(
+                    Some(stream_sum),
+                    Some(var_get("c_sum")),
+                    &[("c_sum", "sum", "u32"), ("c_x", "x", "u32")],
+                ),
             ),
         ],
     }

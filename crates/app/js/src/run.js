@@ -1,7 +1,7 @@
 import { generate } from '@bytecodealliance/jco/component';
 import { WASIShim } from '@bytecodealliance/preview2-shim/instantiation';
 
-import { camel, parseResourceFunc, defaultValue, fmt, markStub, parseArg, pretty, resetResources, resourceInfo, upperCamel } from './values.js';
+import { camel, chunkItems, parseResourceFunc, defaultValue, fmt, isAsyncIterable, markStub, parseArg, pretty, resetResources, resourceInfo, setStubItems, streamInfo, upperCamel } from './values.js';
 
 export { camel, fmt, parseArg, parseResourceFunc, pretty };
 
@@ -9,6 +9,18 @@ export { camel, fmt, parseArg, parseResourceFunc, pretty };
 export function defaultFor(ty, types, make = null) {
   return ty ? defaultValue(ty, types, true, make) : undefined;
 }
+
+/** Stub stream lengths per import key (`iface#func`, as FuncInfo.key); default 3 items. */
+let streamCounts = {};
+export const DEFAULT_STREAM_COUNT = 3;
+export function setStreamCounts(counts) { streamCounts = { ...(counts || {}) }; }
+
+/**
+ * True if this JS engine can run components that use the component-model async ABI: jco's generated code
+ * needs WebAssembly JSPI (`WebAssembly.Suspending`): Chrome 137+, Node 24 with `--experimental-wasm-jspi`.
+ */
+export const jspiAvailable = () => typeof WebAssembly !== 'undefined' && typeof WebAssembly.Suspending === 'function';
+export const NO_JSPI = 'this browser lacks WebAssembly JSPI (needed for async components): use Chrome 137+ or run the component with wasmtime';
 
 export function stripVersion(iface) {
   const i = iface.lastIndexOf('@');
@@ -59,17 +71,20 @@ export function buildImports(imports, log, types = {}) {
       o[C.name] = C;
       setIface(f.iface, o);
       const rname = types[key]?.name ?? rf.resource;
+      const later = (fn) => (f.async ? async function (...a) { return fn.apply(this, a); } : fn);
       if (rf.kind === 'method') {
-        C.prototype[camel(rf.name)] = function (...args) {
-          return stubCall(`${rname}#${resourceInfo(this, rname).id}.${rf.name}`, args, f.result, types, log, make);
-        };
+        C.prototype[camel(rf.name)] = later(function (...args) {
+          return stubCall(`${rname}#${resourceInfo(this, rname).id}.${rf.name}`, args, f.result, types, log, make, f.key);
+        });
       } else if (rf.kind === 'static') {
-        C[camel(rf.name)] = (...args) => stubCall(`${rname}.${rf.name}`, args, f.result, types, log, make);
+        C[camel(rf.name)] = later((...args) => stubCall(`${rname}.${rf.name}`, args, f.result, types, log, make, f.key));
       }
       continue;
     }
     const label = f.iface ? `${f.iface}.${f.func}` : f.func;
-    const fn = stubFn(label, f.result, types, log, make);
+    let fn = stubFn(label, f.result, types, log, make, f.key);
+    // Async imports return a promise (jco awaits it inside the async lower).
+    if (f.async) { const sync = fn; fn = async (...a) => sync(...a); }
     if (f.iface) {
       const o = ifaceObj(f.iface);
       o[camel(f.func)] = fn;
@@ -109,14 +124,15 @@ function stubResource(key, types, log) {
   return C;
 }
 
-function stubCall(label, args, resultType, types, log, make) {
+function stubCall(label, args, resultType, types, log, make, key = null) {
+  setStubItems(streamCounts[key] ?? DEFAULT_STREAM_COUNT);
   const ret = defaultFor(resultType, types, make);
   log.push(`${label}(${args.map(fmt).join(', ')})${resultType ? ' -> ' + fmt(ret) : ''}`);
   return ret;
 }
 
-function stubFn(label, resultType, types, log, make = null) {
-  return (...args) => stubCall(label, args, resultType, types, log, make);
+function stubFn(label, resultType, types, log, make = null, key = null) {
+  return (...args) => stubCall(label, args, resultType, types, log, make, key);
 }
 
 /** Stub for an import we know nothing about (e.g. a still-open import of a bound dependency): any function returns undefined. */
@@ -128,6 +144,16 @@ function fallbackImport(name, log) {
   return new Proxy({}, {
     get: (_, prop) => (typeof prop === 'string' ? stubFn(`${name}.${prop}`, null, {}, log) : undefined),
   });
+}
+
+/**
+ * Workaround for jco 1.43: the host cannot write into a unit stream (`stream` / `stream<_>`): the buffer for
+ * "none" elements fails its element metadata check ("missing/invalid element metadata"; items given as
+ * `undefined` even deadlock). The metadata of such elements has `isNone` set and no alignment, so accept that.
+ * Without the string (a different jco version) the code is left alone.
+ */
+export function patchJco(code) {
+  return code.replace('typeof args.elemMeta.align32 != "number")', 'typeof args.elemMeta.align32 != "number" && !args.elemMeta.isNone)');
 }
 
 /** Transpile a component in memory and instantiate it against `imports` (see buildImports). */
@@ -145,13 +171,19 @@ export async function instantiateComponent(componentBytes, importObject, log = [
   }
   const byName = new Map(files);
   const jsKey = [...byName.keys()].find((k) => k.endsWith('.js'));
-  const url = 'data:text/javascript;base64,' + toBase64(byName.get(jsKey));
-  const mod = await import(/* @vite-ignore */ url);
-  return mod.instantiate(async (path) => {
-    const bytes = byName.get(path);
-    if (!bytes) throw new Error('missing core module ' + path);
-    return WebAssembly.compile(bytes);
-  }, importObject);
+  const url = 'data:text/javascript;base64,' + toBase64(new TextEncoder().encode(patchJco(new TextDecoder().decode(byName.get(jsKey)))));
+  try {
+    const mod = await import(/* @vite-ignore */ url);
+    return await mod.instantiate(async (path) => {
+      const bytes = byName.get(path);
+      if (!bytes) throw new Error('missing core module ' + path);
+      return WebAssembly.compile(bytes);
+    }, importObject);
+  } catch (e) {
+    // Generated code of async components builds `WebAssembly.Suspending` wrappers while instantiating.
+    if (!jspiAvailable() && /Suspending/.test(String(e?.message))) throw new Error(NO_JSPI);
+    throw e;
+  }
 }
 
 /** Look up an exported function: world-level `calc`, `inst[iface][camel(func)]` or a resource constructor/static. */
@@ -172,14 +204,54 @@ export function findExport(inst, iface, func) {
 }
 
 /**
- * Run one export against stub/wasi imports.
- * target: { iface, func, params: [{name,type}], result }, args: strings (see parseArg), imports: FuncInfo[]
- * (the imports to stub), types: Analysis.types.
- * Returns { result: pretty JSON text | null, err: pretty JSON text | null, log }.
- * `err`: an export returning `result<_, E>` reports err by throwing (jco ComponentError, `.payload` = E).
+ * Re-expose a stream a guest returned as a host-made async generator. jco 1.43 cannot pass a guest-produced
+ * stream as the result of a host import to another instance, so streams crossing instances are copied through the host.
  */
-export async function runComponent(componentBytes, target, args, imports, types = {}) {
+export async function* rewrap(stream) {
+  for await (const chunk of stream) yield chunk;
+}
+
+// The run in progress that can be stopped (stream consumption), see stopRun.
+let live = null;
+/** Stop the live stream of the current run (drops the readable end, the producer sees the drop). */
+export function stopRun() { live?.stop(); }
+
+/**
+ * Consume a jco stream into `onItem(item)` until it ends or `stop()` is called. Items are converted to plain
+ * element values (numeric streams arrive as typed-array chunks, see values.js `chunkItems`).
+ * Returns 'ended' | 'stopped'.
+ */
+export async function consumeStream(stream, info, onItem, handle = {}) {
+  const it = stream[Symbol.asyncIterator]();
+  let stopped = false;
+  let wake;
+  const stopSignal = new Promise((r) => { wake = r; });
+  handle.stop = () => { stopped = true; wake(); };
+  try {
+    for (;;) {
+      const step = await Promise.race([it.next(), stopSignal.then(() => null)]);
+      if (stopped || !step) break;
+      if (step.done) return 'ended';
+      for (const x of chunkItems(info, step.value)) onItem(x);
+    }
+  } finally {
+    if (stopped) Promise.resolve(it.return?.()).catch(() => {}); // drop the reader (do not wait for a pending read)
+  }
+  return 'stopped';
+}
+
+/**
+ * Run one export against stub/wasi imports.
+ * target: { iface, func, params: [{name,type}], result, async? }, args: strings (see parseArg), imports: FuncInfo[]
+ * (the imports to stub), types: Analysis.types. `onUpdate({items: string[], done, status})` reports the live
+ * items of a `stream<T>` result (fmt text per item; `status`: running | ended | stopped).
+ * Returns { result: pretty JSON text | null, err: pretty JSON text | null, log, stream?: {items, status} }.
+ * `err`: an export returning `result<_, E>` reports err by throwing (jco ComponentError, `.payload` = E).
+ * A `stream<T>` result is consumed to its end (or until stopRun()), `future<T>` is awaited.
+ */
+export async function runComponent(componentBytes, target, args, imports, types = {}, onUpdate = null) {
   const log = [];
+  if (target.async && !jspiAvailable()) throw new Error(NO_JSPI);
   resetResources();
   const inst = await instantiateComponent(componentBytes, buildImports(imports || [], log, types), log);
   const fn = findExport(inst, target.iface, target.func);
@@ -187,6 +259,30 @@ export async function runComponent(componentBytes, target, args, imports, types 
   let r;
   try {
     r = await fn(...vals);
+    const si = streamInfo(target.result);
+    if (si?.kind === 'future') r = await r;
+    else if (si?.kind === 'stream' && isAsyncIterable(r)) {
+      const items = [];
+      const handle = {};
+      const run = { stop: () => handle.stop?.() };
+      live = run;
+      let timer = null;
+      const push = (status, done) => onUpdate?.({ items: items.slice(-MAX_ITEMS), count: items.length, done, status });
+      const flush = () => { timer = null; push('running', false); };
+      push('running', false);
+      let status;
+      try {
+        status = await consumeStream(r, si, (x) => {
+          items.push(si.elem ? fmt(x) : '()');
+          timer ??= setTimeout(flush, 30);
+        }, handle);
+      } finally {
+        clearTimeout(timer);
+        if (live === run) live = null;
+      }
+      push(status, true);
+      return { result: null, err: null, log, stream: { items: items.slice(-MAX_ITEMS), count: items.length, status } };
+    }
   } catch (e) {
     if (typeof target.result === 'string' && target.result.startsWith('result') && e && typeof e === 'object' && 'payload' in e) {
       return { result: null, err: pretty(e.payload), log };
@@ -195,6 +291,7 @@ export async function runComponent(componentBytes, target, args, imports, types 
   }
   return { result: r === undefined ? null : pretty(r), err: null, log };
 }
+const MAX_ITEMS = 500;
 
 /** M1 convenience: call a world-level export of an import-free component. */
 export async function transpileAndRun(componentBytes, fnName, args) {

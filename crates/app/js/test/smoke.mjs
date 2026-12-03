@@ -15,16 +15,17 @@ await p.evaluate(() => localStorage.clear());
 await p.reload();
 await p.waitForSelector('.blocklySvg', { timeout: 20000 });
 await p.waitForSelector('#tabs .tab');
-const tabs = (await p.locator('#tabs .tab').allTextContents());
+const tabs = (await p.locator('#tabs .tab').allTextContents()).map((t) => t.replace(/async$/, ''));
 console.log('tabs:', tabs.join());
 for (const t of ['calc', 'greet', 'total', 'fib3', 'cm:demo/stats#mean', 'cm:demo/shapes#make-rect', 'cm:demo/shapes#area',
-  'cm:demo/counters#[constructor]counter', 'cm:demo/counters#[method]counter.add', 'cm:demo/counters#[static]counter.zero'])
+  'cm:demo/counters#[constructor]counter', 'cm:demo/counters#[method]counter.add', 'cm:demo/counters#[static]counter.zero',
+  'cm:demo/ticks#ticker'])
   check(tabs.includes(t), 'tab ' + t);
 check((await p.locator('#tabs .tab[disabled]').count()) === 0, 'no unsupported tabs');
 check((await p.inputValue('#world')) === 'cm:demo/demo', 'world selected');
 check((await p.textContent('#wit-view')).includes('world demo') || true, 'WIT view');
 
-const pick = async (key) => { await p.locator('#tabs .tab', { hasText: new RegExp('^' + key.replace(/[.*+?^${}()|[\]\\#:/]/g, (c) => '\\' + c) + '$') }).click(); await p.selectOption('#run-export', key); };
+const pick = async (key) => { await p.locator('#tabs .tab', { hasText: new RegExp('^' + key.replace(/[.*+?^${}()|[\]\\#:/]/g, (c) => '\\' + c) + '(async)?$') }).click(); await p.selectOption('#run-export', key); };
 const run = async () => {
   await p.click('#run');
   await settled();
@@ -117,7 +118,7 @@ const rb = await p.evaluate(() => {
   const blocks = w.getAllBlocks();
   const cats = w.getToolbox().getToolboxItems().find((i) => i.getName?.() === 'cm:demo/counters');
   const inFlyout = cats ? (cats.getContents?.() ?? []).map((c) => c.type + ':' + JSON.stringify(c.extraState ?? {})) : [];
-  return { types: blocks.map((b) => b.type).filter((t) => t.startsWith('cm_resource')), warned: blocks.filter((b) => b.getWarningText()).length, inFlyout };
+  return { types: blocks.map((b) => b.type).filter((t) => t.startsWith('cm_resource')), warned: blocks.filter((b) => b.getIcon('warning')).length, inFlyout };
 });
 check(rb.types.includes('cm_resource_set_state') && rb.warned === 0, 'resource blocks load without warnings: ' + JSON.stringify(rb));
 // Clearing the state type: the build fails with a clear message.
@@ -131,6 +132,38 @@ await stateSel.selectOption('cm:demo/counters#counter-state');
 await p.waitForTimeout(300);
 await run();
 check((await resultText()).endsWith('= <counter #1>') && !(await p.textContent('#error')), 'works again after choosing the state type: ' + (await resultText()) + (await p.textContent('#error')));
+// ---- M6: async export returning a live stream ----------------------------------------------------------
+check((await p.locator('#tabs .tab .badge-async').count()) === 1, 'one async badge on the ticker tab');
+check((await p.locator('#tabs .tab:has(.badge-async)').textContent()).startsWith('cm:demo/ticks#ticker'), 'badge sits on the ticker tab');
+await pick('cm:demo/ticks#ticker');
+await p.locator('#run-params input.arg').nth(0).fill('5');
+await p.click('#run');
+await p.waitForFunction(() => /stream ended/.test(document.querySelector('#stream-status')?.textContent ?? '') || document.querySelector('#error').textContent, null, { timeout: 60000 });
+check(!(await p.textContent('#error')), 'ticker: no error: ' + (await p.textContent('#error')));
+check((await p.locator('#stream-items li').allTextContents()).join() === '0,1,2,3,4', 'ticker items: ' + (await p.locator('#stream-items li').allTextContents()).join());
+check((await p.textContent('#stream-status')).includes('5 items'), 'stream status: ' + (await p.textContent('#stream-status')));
+check((await resultText()).startsWith('cm:demo/ticks#ticker = stream'), 'ticker result line: ' + (await resultText()));
+check(await p.locator('#stop').evaluate((e) => e.classList.contains('hidden')), 'Stop hidden after the stream ended');
+// A long stream: Stop drops the reader.
+await p.locator('#run-params input.arg').nth(0).fill('100000000');
+await p.click('#run');
+await p.waitForFunction(() => !document.querySelector('#stop').classList.contains('hidden') && document.querySelectorAll('#stream-items li').length >= 3, null, { timeout: 60000 });
+await p.click('#stop');
+await p.waitForFunction(() => /stream stopped/.test(document.querySelector('#stream-status')?.textContent ?? ''), null, { timeout: 30000 });
+const stoppedAt = await p.locator('#stream-items li').count();
+await p.waitForTimeout(500);
+check((await p.locator('#stream-items li').count()) === stoppedAt && stoppedAt >= 3, 'no more items after Stop: ' + stoppedAt);
+await p.waitForFunction(() => !document.querySelector('#run').disabled, null, { timeout: 30000 });
+// The async blocks are in the Async toolbox category.
+const asyncCat = await p.evaluate(() => {
+  const w = window.__cmb.workspace();
+  const item = w.getToolbox().getToolboxItems().find((i) => i.getName?.() === 'Async');
+  return item ? (item.getContents?.() ?? []).map((c) => c.type) : null;
+});
+check(asyncCat && ['cm_stream_new', 'cm_stream_write', 'cm_stream_read', 'cm_stream_for_each', 'cm_select', 'cm_task_return', 'cm_close', 'cm_future_new']
+  .every((t) => asyncCat.includes(t)), 'Async toolbox category: ' + JSON.stringify(asyncCat));
+const ticker = await p.evaluate(() => window.__cmb.workspace().getAllBlocks().map((x) => [x.type, x.getIcon('warning') ? (x.getIcon('warning').getText?.() ?? 'warning') : null]).filter((x) => x[1] || x[0].startsWith('cm_s') || x[0] === 'cm_task_return'));
+check(ticker.length >= 3 && ticker.every((x) => !x[1]), 'ticker blocks load without warnings: ' + JSON.stringify(ticker));
 // calc tab again for the following steps
 await pick('calc');
 
@@ -255,12 +288,17 @@ check((await p.locator('.blocklyDraggable[data-id]').count()) > 5, 'blocks resto
 // Sources: add a WIT source with a new world.
 await p.click('#add-source');
 await p.fill('#src-name', 'extra.wit');
-await p.fill('#src-text', 'package x:y;\nworld w { export f: func(v: bool) -> bool; }\n');
+await p.fill('#src-text', 'package x:y;\nworld w { import feed: async func(n: u32) -> stream<u32>; export f: func(v: bool) -> bool; }\n');
 await p.click('#src-save');
 await p.waitForFunction(() => document.querySelectorAll('#world option').length === 2);
 await p.selectOption('#world', 'x:y/w');
 await p.waitForFunction(() => document.querySelector('#tabs .tab')?.textContent === 'f');
 check(true, 'new world gives tab f');
 check((await p.locator('.blocklyDraggable[data-id]').count()) >= 1, 'workspace for f has cm_function');
+// Stub streams: an unbound import returning a stream gets an items-per-stub setting (default 3).
+check(!(await p.locator('#stub-streams').evaluate((e) => e.classList.contains('hidden'))), 'stub streams section shown');
+check((await p.locator('#stub-streams .stub-count').inputValue()) === '3', 'default 3 items per stub stream');
+await p.locator('#stub-streams .stub-count').fill('5');
+check((await p.locator('#stub-streams .stub-count').inputValue()) === '5', 'stub stream count editable');
 await b.close();
 check(errors.length === 0, 'no page errors');

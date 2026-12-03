@@ -77,20 +77,68 @@ fn type_blocks(ty: &Ty) -> Vec<Value> {
 
 /// Toolbox for a project without a selected world.
 pub fn toolbox_empty() -> Value {
-    json!({ "kind": "categoryToolbox", "contents": fixed_categories(&[], &[]) })
+    json!({ "kind": "categoryToolbox", "contents": fixed_categories(&[], &[], &[]) })
 }
 
-/// The standard categories; `lists` / `tuples` are extra list / tuple types to offer.
-fn fixed_categories(lists: &[Ty], tuples: &[Ty]) -> Vec<Value> {
+/// The "Async" category: blocks for streams, futures and async functions. `handles` are
+/// the stream and future types the world's functions mention (only those can be used).
+fn async_category(handles: &[Ty]) -> Value {
+    let mut contents = vec![
+        block("cm_task_return"),
+        block("cm_discard"),
+        json!({ "kind": "block", "type": "controls_flow_statements", "fields": { "FLOW": "BREAK" } }),
+        json!({ "kind": "block", "type": "controls_flow_statements", "fields": { "FLOW": "CONTINUE" } }),
+    ];
+    let mut news: Vec<Value> = handles
+        .iter()
+        .map(|t| {
+            let ty = if matches!(t, Ty::Stream(_)) {
+                "cm_stream_new"
+            } else {
+                "cm_future_new"
+            };
+            generic(ty, json!({ "type": t.key() }))
+        })
+        .collect();
+    if !handles.iter().any(|t| matches!(t, Ty::Stream(_))) {
+        news.push(generic("cm_stream_new", json!({ "type": "stream<u32>" })));
+    }
+    if !handles.iter().any(|t| matches!(t, Ty::Future(_))) {
+        news.push(generic("cm_future_new", json!({ "type": "future<u32>" })));
+    }
+    contents.extend(news);
+    contents.extend(
+        [
+            "cm_stream_write",
+            "cm_stream_read",
+            "cm_stream_for_each",
+            "cm_future_write",
+            "cm_future_read",
+            "cm_close",
+        ]
+        .map(block),
+    );
+    contents.push(generic(
+        "cm_select",
+        json!({ "branches": [{ "var": null }, { "var": null }] }),
+    ));
+    category("Async", 300, contents)
+}
+
+/// The standard categories; `lists` / `tuples` are extra list / tuple types to offer,
+/// `handles` the stream and future types of the world.
+fn fixed_categories(lists: &[Ty], tuples: &[Ty], handles: &[Ty]) -> Vec<Value> {
     let mut list_blocks = vec![generic(
         "cm_list_create",
         json!({ "type": "list<s32>", "itemCount": 2 }),
     )];
-    list_blocks.extend(
-        lists
-            .iter()
-            .map(|t| generic("cm_list_create", json!({ "type": t.key(), "itemCount": 2 }))),
-    );
+    list_blocks.extend(lists.iter().map(|t| {
+        let n = match t {
+            Ty::FixedList(_, n) => *n,
+            _ => 2,
+        };
+        generic("cm_list_create", json!({ "type": t.key(), "itemCount": n }))
+    }));
     list_blocks.extend(["cm_list_length", "cm_list_get", "cm_list_append"].map(block));
     let mut tuple_blocks = vec![
         generic("cm_tuple", json!({ "type": "tuple<s32, s32>" })),
@@ -127,7 +175,12 @@ fn fixed_categories(lists: &[Ty], tuples: &[Ty]) -> Vec<Value> {
         category(
             "Loops",
             120,
-            vec![block("controls_whileUntil"), block("cm_for_each")],
+            vec![
+                block("controls_whileUntil"),
+                block("cm_for_each"),
+                json!({ "kind": "block", "type": "controls_flow_statements", "fields": { "FLOW": "BREAK" } }),
+                json!({ "kind": "block", "type": "controls_flow_statements", "fields": { "FLOW": "CONTINUE" } }),
+            ],
         ),
         category(
             "Math",
@@ -151,6 +204,7 @@ fn fixed_categories(lists: &[Ty], tuples: &[Ty]) -> Vec<Value> {
         category("Tuples", 40, tuple_blocks),
         json!({ "kind": "category", "name": "Variables", "custom": "CMB_TYPED_VARIABLES" }),
         category("Function", 290, vec![block("cm_param"), block("cm_return")]),
+        async_category(handles),
     ]
 }
 
@@ -212,14 +266,20 @@ fn build(world: &World, calls: &[FuncInfo], group_calls: bool) -> Vec<Value> {
                 return;
             }
             match t {
-                Ty::List(_) => lists.push(t.clone()),
+                Ty::List(_) | Ty::FixedList(..) => lists.push(t.clone()),
                 Ty::Tuple(_) => tuples.push(t.clone()),
                 Ty::Option(_) | Ty::Result(..) => variants.push(t.clone()),
                 _ => {}
             }
         });
     }
-    let mut contents = fixed_categories(&lists, &tuples);
+    let handles: Vec<Ty> = world
+        .types
+        .anchors
+        .keys()
+        .filter_map(|k| world.types.parse(k).ok())
+        .collect();
+    let mut contents = fixed_categories(&lists, &tuples, &handles);
     if !variants.is_empty() {
         let blocks = variants.iter().flat_map(type_blocks).collect();
         contents.push(category("Option & Result", 20, blocks));

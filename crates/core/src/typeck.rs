@@ -9,6 +9,7 @@ use crate::error::{CompileError, Result};
 use crate::ir::*;
 use crate::types::TypeTable;
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 /// Checks one workspace and lowers its `cm_function` block to IR.
@@ -63,6 +64,8 @@ pub fn check_workspace(
         types,
         resources,
         cell: None,
+        is_async: decl.is_async,
+        loops: Cell::new(0),
     };
     let body = checker.stmts(hat.input("BODY"))?;
     if sig.result.is_some() && !always_returns(&body) {
@@ -73,6 +76,9 @@ pub fn check_workspace(
     }
     Ok(Function {
         key: name.to_owned(),
+        iface: decl.iface.clone(),
+        name: decl.name.clone(),
+        is_async: decl.is_async,
         sig: sig.clone(),
         locals,
         body,
@@ -125,6 +131,7 @@ pub fn check_cell(
     };
     // The cell implements no resources: all resources are imported ones to it.
     let resources = Resources::default();
+    let is_async = ws.blocks.blocks.iter().any(|b| blocks_async(b, imports));
     let checker = Checker {
         sig: &sig,
         imports,
@@ -132,6 +139,8 @@ pub fn check_cell(
         types,
         resources: &resources,
         cell: Some(env),
+        is_async,
+        loops: Cell::new(0),
     };
     let mut body = checker.stmts(hat.input("BODY"))?;
     let mut result = None;
@@ -145,6 +154,9 @@ pub fn check_cell(
     }
     Ok(Function {
         key: "run".to_owned(),
+        iface: None,
+        name: "run".to_owned(),
+        is_async,
         sig: Signature {
             params: Vec::new(),
             result,
@@ -154,9 +166,35 @@ pub fn check_cell(
     })
 }
 
+/// Blocks that may wait: reads and writes of streams and futures, and calls of async
+/// functions. A notebook cell using one of them is lifted async.
+fn blocks_async(b: &Block, imports: &[FuncDecl]) -> bool {
+    b.chain().any(|b| {
+        let blocking = match b.ty.as_str() {
+            "cm_stream_read" | "cm_stream_write" | "cm_stream_for_each" | "cm_select"
+            | "cm_future_read" | "cm_future_write" => true,
+            "cm_call" => {
+                let func = b.extra_state.get("func").and_then(Value::as_str);
+                let iface = b.extra_state.get("iface").and_then(Value::as_str);
+                imports.iter().any(|d| {
+                    d.is_async && Some(d.name.as_str()) == func && d.iface.as_deref() == iface
+                })
+            }
+            _ => false,
+        };
+        blocking
+            || b.inputs.values().any(|i| {
+                [&i.block, &i.shadow]
+                    .into_iter()
+                    .flatten()
+                    .any(|c| blocks_async(c, imports))
+            })
+    })
+}
+
 fn always_returns(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
-        StmtKind::Return(_) => true,
+        StmtKind::Return(_) | StmtKind::TaskReturn(_) => true,
         StmtKind::If {
             then, otherwise, ..
         } => always_returns(then) && always_returns(otherwise),
@@ -175,6 +213,10 @@ struct Checker<'a> {
     resources: &'a Resources,
     /// Set when checking a notebook cell.
     cell: Option<&'a CellEnv>,
+    /// The function is `async` (may block).
+    is_async: bool,
+    /// Number of enclosing loops (`break` / `continue` need one).
+    loops: Cell<u32>,
 }
 
 /// A literal as written in the workspace, before it has a type.
@@ -299,6 +341,46 @@ impl<'a> Checker<'a> {
                     ));
                 }
             },
+            "cm_task_return" => self.task_return(b)?,
+            "cm_discard" => StmtKind::Discard(self.expr(require(b, "VALUE")?, None)?),
+            "controls_flow_statements" => {
+                if self.loops.get() == 0 {
+                    return Err(CompileError::at(
+                        &b.id,
+                        "break and continue only work inside a loop",
+                    ));
+                }
+                match require_field(b, "FLOW")? {
+                    "BREAK" => StmtKind::Break,
+                    "CONTINUE" => StmtKind::Continue,
+                    other => return Err(unknown_op(b, other)),
+                }
+            }
+            "cm_stream_new" | "cm_future_new" => self.handle_new(b)?,
+            "cm_future_write" => {
+                self.blocking(b)?;
+                let future = self.expr(require(b, "FUTURE")?, None)?;
+                let Ty::FutureWriter(payload) = &future.ty else {
+                    return Err(CompileError::at(
+                        &future.block_id,
+                        format!("expected a future writer, found {}", future.ty),
+                    ));
+                };
+                let value = self.payload_value(b, "VALUE", payload.as_deref())?;
+                StmtKind::FutureWrite { future, value }
+            }
+            "cm_close" => {
+                let h = self.expr(require(b, "HANDLE")?, None)?;
+                if !h.ty.is_async_handle() {
+                    return Err(CompileError::at(
+                        &h.block_id,
+                        format!("expected a stream or future end, found {}", h.ty),
+                    ));
+                }
+                StmtKind::Close(h)
+            }
+            "cm_stream_for_each" => self.stream_for_each(b)?,
+            "cm_select" => self.select(b)?,
             "variables_set" => {
                 let (id, ty) = self.var(b)?;
                 StmtKind::Set(id, self.typed_expr(require(b, "VALUE")?, &ty)?)
@@ -322,7 +404,7 @@ impl<'a> Checker<'a> {
                 if sig.result.is_some() {
                     return Err(CompileError::at(
                         &b.id,
-                        "the result of a call must be used (calls with a result are values)",
+                        "the result of a call must be used (calls with a result are values; use a discard block to ignore it)",
                     ));
                 }
                 StmtKind::Expr(call)
@@ -336,7 +418,7 @@ impl<'a> Checker<'a> {
                 }
                 StmtKind::While {
                     cond,
-                    body: self.stmts(b.input("DO"))?,
+                    body: self.loop_body(b.input("DO"))?,
                 }
             }
             other => {
@@ -460,8 +542,218 @@ impl<'a> Checker<'a> {
         Ok(StmtKind::ForEach {
             var,
             list,
-            body: self.stmts(b.input("DO"))?,
+            body: self.loop_body(b.input("DO"))?,
         })
+    }
+
+    /// The statements of a loop body (`break` / `continue` are allowed inside).
+    fn loop_body(&self, first: Option<&Block>) -> Result<Vec<Stmt>> {
+        self.loops.set(self.loops.get() + 1);
+        let body = self.stmts(first);
+        self.loops.set(self.loops.get() - 1);
+        body
+    }
+
+    /// Errors unless the function may block.
+    fn blocking(&self, b: &Block) -> Result<()> {
+        if self.is_async {
+            Ok(())
+        } else {
+            Err(CompileError::at(
+                &b.id,
+                format!(
+                    "'{}' may wait, so it is only allowed in an async function (this one is synchronous)",
+                    b.ty
+                ),
+            ))
+        }
+    }
+
+    /// Stream and future types must be reachable through a function of the world (the
+    /// component model ties the built-ins to one).
+    fn handle_type(&self, b: &Block, ty: &Ty) -> Result<()> {
+        if self.types.anchors.contains_key(&ty.key()) {
+            return Ok(());
+        }
+        Err(CompileError::at(
+            &b.id,
+            format!(
+                "no function of the world mentions {ty}: the component model needs one to create or use it (add an import or export that uses {ty})"
+            ),
+        ))
+    }
+
+    /// An optional payload input (`VALUE`) matching the payload type of a stream/future.
+    fn payload_value(&self, b: &Block, input: &str, payload: Option<&Ty>) -> Result<Option<Expr>> {
+        match payload {
+            Some(t) => Ok(Some(self.typed_expr(require(b, input)?, t)?)),
+            None => {
+                if b.input(input).is_some() {
+                    return Err(CompileError::at(&b.id, "this stream carries no values"));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// `cm_task_return`: `task.return` and continue.
+    fn task_return(&self, b: &Block) -> Result<StmtKind> {
+        if !self.is_async || self.cell.is_some() {
+            return Err(CompileError::at(
+                &b.id,
+                "task return is only available in async functions (and not in cells)",
+            ));
+        }
+        match (&self.sig.result, b.input("VALUE")) {
+            (Some(ty), Some(v)) => Ok(StmtKind::TaskReturn(Some(self.typed_expr(v, ty)?))),
+            (Some(_), None) => Err(CompileError::at(
+                &b.id,
+                "missing input VALUE on 'cm_task_return' block",
+            )),
+            (None, None) => Ok(StmtKind::TaskReturn(None)),
+            (None, Some(_)) => Err(CompileError::at(
+                &b.id,
+                "this function returns nothing, but a value is given",
+            )),
+        }
+    }
+
+    /// `cm_stream_new` / `cm_future_new`: creates both ends into two typed variables.
+    fn handle_new(&self, b: &Block) -> Result<StmtKind> {
+        let ty = self.block_type(b)?;
+        let want_stream = b.ty == "cm_stream_new";
+        let ok = if want_stream {
+            matches!(ty, Ty::Stream(_))
+        } else {
+            matches!(ty, Ty::Future(_))
+        };
+        if !ok {
+            return Err(CompileError::at(
+                &b.id,
+                format!(
+                    "expected a {} type, found {ty}",
+                    if want_stream { "stream" } else { "future" }
+                ),
+            ));
+        }
+        self.handle_type(b, &ty)?;
+        let writer = match &ty {
+            Ty::Stream(t) => Ty::StreamWriter(t.clone()),
+            Ty::Future(t) => Ty::FutureWriter(t.clone()),
+            _ => unreachable!(),
+        };
+        let var_field = |field: &str, want: &Ty| -> Result<LocalId> {
+            let id = b.field_var_id(field).ok_or_else(|| {
+                CompileError::at(
+                    &b.id,
+                    format!("missing variable {field} on '{}' block", b.ty),
+                )
+            })?;
+            let (local, have) = self.var_by_id(b, id)?;
+            if have != *want {
+                return Err(CompileError::at(
+                    &b.id,
+                    format!("type mismatch: variable {field} must be {want}, but it is {have}"),
+                ));
+            }
+            Ok(local)
+        };
+        Ok(StmtKind::HandleNew {
+            read: var_field("READ", &ty)?,
+            write: var_field("WRITE", &writer)?,
+            ty,
+        })
+    }
+
+    /// A stream reader input.
+    fn stream_input(&self, b: &Block, input: &str) -> Result<Expr> {
+        let e = self.expr(require(b, input)?, None)?;
+        if matches!(e.ty, Ty::Stream(_)) {
+            self.handle_type(b, &e.ty)?;
+            Ok(e)
+        } else {
+            Err(CompileError::at(
+                &e.block_id,
+                format!("expected a stream (readable end), found {}", e.ty),
+            ))
+        }
+    }
+
+    fn stream_for_each(&self, b: &Block) -> Result<StmtKind> {
+        self.blocking(b)?;
+        let stream = self.stream_input(b, "STREAM")?;
+        let var = match (stream.ty.payload(), b.field_var_id("VAR")) {
+            (Some(t), Some(id)) => {
+                let (local, have) = self.var_by_id(b, id)?;
+                if have != *t {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!(
+                            "type mismatch: the stream carries {t}, but the variable is {have}"
+                        ),
+                    ));
+                }
+                Some(local)
+            }
+            (Some(_), None) => {
+                return Err(CompileError::at(
+                    &b.id,
+                    format!("missing variable on '{}' block", b.ty),
+                ));
+            }
+            (None, _) => None,
+        };
+        Ok(StmtKind::StreamForEach {
+            var,
+            stream,
+            body: self.loop_body(b.input("DO"))?,
+        })
+    }
+
+    fn select(&self, b: &Block) -> Result<StmtKind> {
+        self.blocking(b)?;
+        let listed = b
+            .extra_state
+            .get("branches")
+            .and_then(Value::as_array)
+            .ok_or_else(|| CompileError::at(&b.id, "select block lists no branches"))?;
+        if listed.is_empty() {
+            return Err(CompileError::at(&b.id, "select needs at least one stream"));
+        }
+        let mut branches = Vec::new();
+        for (i, entry) in listed.iter().enumerate() {
+            let stream = self.stream_input(b, &format!("STREAM{i}"))?;
+            let var = match (
+                stream.ty.payload(),
+                entry.get("var").and_then(Value::as_str),
+            ) {
+                (Some(t), Some(id)) => {
+                    let (local, have) = self.var_by_id(b, id)?;
+                    if have != *t {
+                        return Err(CompileError::at(
+                            &b.id,
+                            format!(
+                                "type mismatch: branch {i} receives {t}, but the variable is {have}"
+                            ),
+                        ));
+                    }
+                    Some(local)
+                }
+                (Some(_), None) => {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("branch {i} needs a variable for the received value"),
+                    ));
+                }
+                (None, _) => None,
+            };
+            branches.push(SelectBranch {
+                stream,
+                var,
+                body: self.loop_body(b.input(&format!("DO{i}")))?,
+            });
+        }
+        Ok(StmtKind::Select(branches))
     }
 
     /// `match` over an enum, variant, option or result.
@@ -565,6 +857,15 @@ impl<'a> Checker<'a> {
                 format!("cannot call '{}': {reason}", display_key(iface, func)),
             )
         })?;
+        if decl.is_async && !self.is_async {
+            return Err(CompileError::at(
+                &b.id,
+                format!(
+                    "'{}' is an async function and may wait, so it can only be called from an async function (this one is synchronous)",
+                    display_key(iface, func)
+                ),
+            ));
+        }
         let given = b
             .inputs
             .iter()
@@ -806,13 +1107,21 @@ impl<'a> Checker<'a> {
             }
             "cm_list_create" => {
                 let ty = self.block_type(b)?;
-                let Ty::List(elem) = &ty else {
+                let (Ty::List(elem) | Ty::FixedList(elem, _)) = &ty else {
                     return Err(CompileError::at(
                         &b.id,
                         format!("expected a list type, found {ty}"),
                     ));
                 };
                 let n = self.count(b, "itemCount", "ITEM");
+                if let Ty::FixedList(_, len) = &ty
+                    && n != *len as usize
+                {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("{ty} needs exactly {len} items, but the block has {n}"),
+                    ));
+                }
                 let items = (0..n)
                     .map(|i| self.typed_expr(require(b, &format!("ITEM{i}"))?, elem))
                     .collect::<Result<_>>()?;
@@ -829,6 +1138,12 @@ impl<'a> Checker<'a> {
             }
             "cm_list_append" => {
                 let (list, elem) = self.list_input(b, "LIST")?;
+                if matches!(list.ty, Ty::FixedList(..)) {
+                    return Err(CompileError::at(
+                        &b.id,
+                        format!("{} has a fixed length, so nothing can be appended", list.ty),
+                    ));
+                }
                 let item = self.typed_expr(require(b, "ITEM")?, &elem)?;
                 (
                     list.ty.clone(),
@@ -924,6 +1239,47 @@ impl<'a> Checker<'a> {
                 }
                 (ty.clone(), ExprKind::Const(Const::I32(mask as i32)))
             }
+            "cm_stream_write" => {
+                self.blocking(b)?;
+                let stream = self.expr(require(b, "STREAM")?, None)?;
+                let Ty::StreamWriter(payload) = &stream.ty else {
+                    return Err(CompileError::at(
+                        &stream.block_id,
+                        format!("expected a stream writer, found {}", stream.ty),
+                    ));
+                };
+                self.handle_type(b, &stream.ty.reader().expect("a writer has a reader type"))?;
+                let value = self.payload_value(b, "VALUE", payload.as_deref())?;
+                (
+                    Ty::Bool,
+                    ExprKind::StreamWrite(Box::new(stream), value.map(Box::new)),
+                )
+            }
+            "cm_stream_read" => {
+                self.blocking(b)?;
+                let stream = self.stream_input(b, "STREAM")?;
+                let ty = match stream.ty.payload() {
+                    Some(t) => Ty::Option(std::rc::Rc::new(t.clone())),
+                    None => Ty::Bool,
+                };
+                (ty, ExprKind::StreamRead(Box::new(stream)))
+            }
+            "cm_future_read" => {
+                self.blocking(b)?;
+                let future = self.expr(require(b, "FUTURE")?, None)?;
+                if !matches!(future.ty, Ty::Future(_)) {
+                    return Err(CompileError::at(
+                        &future.block_id,
+                        format!("expected a future (readable end), found {}", future.ty),
+                    ));
+                }
+                self.handle_type(b, &future.ty)?;
+                let ty = match future.ty.payload() {
+                    Some(t) => Ty::Option(std::rc::Rc::new(t.clone())),
+                    None => Ty::Bool,
+                };
+                (ty, ExprKind::FutureRead(Box::new(future)))
+            }
             "cm_flags_has" => {
                 let ty = self.block_type(b)?;
                 let Some(names) = ty.flag_names() else {
@@ -992,7 +1348,7 @@ impl<'a> Checker<'a> {
     fn list_input(&self, b: &Block, input: &str) -> Result<(Expr, Ty)> {
         let list = self.expr(require(b, input)?, None)?;
         match &list.ty {
-            Ty::List(elem) => {
+            Ty::List(elem) | Ty::FixedList(elem, _) => {
                 let elem = (**elem).clone();
                 Ok((list, elem))
             }

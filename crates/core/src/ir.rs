@@ -57,7 +57,41 @@
 //! The IR does not check linearity: a moved or dropped handle that is used again traps in
 //! the host/runtime. Own handles that are never dropped leak.
 //!
-//! Growth path: async adds suspending calls (a flag on [`Call`] / [`FuncDecl`]).
+//! # Async (M6)
+//!
+//! Component-model async (WASI p3) adds `async func`, `stream<T>` and `future<T>`.
+//!
+//! * Stream/future ends are scalars: one `i32` handle (a waitable-table index of the
+//!   component instance). `stream<T>` / `future<T>` are the readable ends and move when
+//!   passed; the writable ends are the internal types `stream-writer<T>` /
+//!   `future-writer<T>`. A handle may be nested anywhere in other types (it is then just
+//!   a 4-byte field of the memory value) and stored in resource state.
+//! * `list<T, N>` ([`Ty::FixedList`]) is a memory value like a tuple of `N` equal
+//!   elements (inline, no pointer): `ListNew`, `ListGet` and `ListLength` handle it.
+//! * **Async exports** are lifted *stackful* (async, no callback): codegen exports
+//!   `[async-lift-stackful]<name>`, a wrapper that lifts the parameters and calls the
+//!   body, which has no wasm result. The body hands its result to the host/caller with
+//!   the canonical built-in `task.return` (core import `[task-return]<name>` from
+//!   `[export]<iface>` / `[export]$root`, parameters = the flattened result, or one
+//!   pointer to the value if more than 16 values). `Return` calls `task.return` and then
+//!   exits the function; [`StmtKind::TaskReturn`] calls it and *continues*, so a function
+//!   can return a stream and then keep producing items. Calling it twice traps (a flag
+//!   makes a function without result return implicitly at its end only if it has not
+//!   returned yet). A function with a result must return on every path (typeck).
+//! * **Blocking.** Everything that may wait ([`StmtKind::StreamForEach`], [`StmtKind::Select`],
+//!   [`StmtKind::FutureWrite`], [`ExprKind::StreamRead`], [`ExprKind::StreamWrite`],
+//!   [`ExprKind::FutureRead`] and calls of async imports) is only allowed in async
+//!   functions (typeck error with the block id otherwise). Codegen uses the *async-lowered*
+//!   built-ins (`[async-lower]...`), which return `BLOCKED` if the operation cannot finish
+//!   at once; it then creates a waitable set, joins the waitable (stream/future end or
+//!   subtask), calls `waitable-set.wait`, unjoins and drops the set. A set per wait keeps
+//!   concurrent tasks of the same instance apart. Imports of async functions are lowered
+//!   with `[async-lower]<name>`: arguments up to 4 flat values (else a pointer), a result
+//!   pointer, the returned status says whether the subtask already finished; otherwise the
+//!   subtask is waited for and dropped. To the block author all of this looks like an
+//!   ordinary blocking call.
+//! * **Loops.** `Break` / `Continue` target the innermost `While`, `ForEach`,
+//!   `StreamForEach` or `Select`.
 
 use std::rc::Rc;
 
@@ -118,6 +152,8 @@ pub struct FuncDecl {
     pub kind: FuncKind,
     /// The resource a constructor, method or static function belongs to.
     pub resource: Option<Rc<Resource>>,
+    /// Declared `async func`.
+    pub is_async: bool,
     /// `Err` holds the reason the function uses features we cannot compile yet.
     pub sig: Result<Signature, String>,
 }
@@ -139,6 +175,12 @@ impl FuncDecl {
 pub struct Function {
     /// Export key, see [`FuncDecl::key`].
     pub key: String,
+    /// Qualified interface name and function name (for the names of the `task.return`
+    /// built-in of async exports).
+    pub iface: Option<String>,
+    pub name: String,
+    /// Lifted as `async func` (see the module docs).
+    pub is_async: bool,
     pub sig: Signature,
     /// Types of the locals (variables); local `i` is [`LocalId`]`(i)`.
     /// Parameters are addressed separately via [`ExprKind::Param`].
@@ -194,6 +236,44 @@ pub enum StmtKind {
         list: Expr,
         body: Vec<Stmt>,
     },
+    /// Evaluates the expression and discards its value.
+    Discard(Expr),
+    /// Leaves the innermost loop.
+    Break,
+    /// Jumps to the next iteration of the innermost loop.
+    Continue,
+    /// `task.return`, then continue (async functions only).
+    TaskReturn(Option<Expr>),
+    /// Creates a stream or future: `ty` is the reader type (`stream<T>` / `future<T>`);
+    /// its readable end goes to local `read`, the writable end to `write`.
+    HandleNew {
+        ty: Ty,
+        read: LocalId,
+        write: LocalId,
+    },
+    /// Writes the value into a future (waits for the reader to be ready).
+    FutureWrite {
+        future: Expr,
+        value: Option<Expr>,
+    },
+    /// Drops a stream/future end (readable or writable).
+    Close(Expr),
+    /// Reads items until the stream ends; each is bound to `var` (absent for unit streams).
+    StreamForEach {
+        var: Option<LocalId>,
+        stream: Expr,
+        body: Vec<Stmt>,
+    },
+    /// Waits for an item of any listed stream and runs that branch; ended streams leave
+    /// the set; ends when all ended or on `Break`.
+    Select(Vec<SelectBranch>),
+}
+
+#[derive(Debug)]
+pub struct SelectBranch {
+    pub stream: Expr,
+    pub var: Option<LocalId>,
+    pub body: Vec<Stmt>,
 }
 
 #[derive(Debug)]
@@ -263,6 +343,12 @@ pub enum ExprKind {
     ResourceNew(Box<Expr>),
     /// The state of an exported resource; the operand is a `borrow<R>` expression.
     ResourceState(Box<Expr>),
+    /// Writes one item (absent for unit streams); `bool`: false if the reader was dropped.
+    StreamWrite(Box<Expr>, Option<Box<Expr>>),
+    /// Reads one item: `option<T>`, or `bool` for unit streams; none/false = ended.
+    StreamRead(Box<Expr>),
+    /// Reads a future: `option<T>` (`bool` for unit futures); none/false = writer dropped.
+    FutureRead(Box<Expr>),
 }
 
 /// Literal in its core wasm representation (`bool`, `char`, enums, flags and integers up

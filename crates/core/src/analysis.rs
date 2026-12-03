@@ -125,6 +125,9 @@ pub struct FuncInfo {
     pub resource: Option<String>,
     /// `freestanding`, `constructor`, `method` or `static`.
     pub kind: &'static str,
+    /// Declared `async func`.
+    #[serde(rename = "async")]
+    pub is_async: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -192,6 +195,20 @@ pub fn analyze(project: &Project) -> Result<Analysis> {
                 let key = t.key();
                 if !variable_types.contains(&key) {
                     variable_types.push(key);
+                }
+            }
+            // Streams and futures (also nested ones) with their writable ends.
+            for key in w.types.anchors.keys() {
+                let Ok(t) = w.types.parse(key) else { continue };
+                let writer = match &t {
+                    Ty::Stream(p) => Ty::StreamWriter(p.clone()),
+                    Ty::Future(p) => Ty::FutureWriter(p.clone()),
+                    _ => continue,
+                };
+                for k in [t.key(), writer.key()] {
+                    if !variable_types.contains(&k) {
+                        variable_types.push(k);
+                    }
                 }
             }
             for f in &w.import_info {

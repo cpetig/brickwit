@@ -358,7 +358,8 @@ impl Ctx {
             self.world.get_untracked(),
             self.workspaces.get_value(),
             self.bindings.get_untracked(),
-            self.resource_state.get_untracked()
+            self.resource_state.get_untracked(),
+            self.stub_counts.get_untracked()
         ]);
         let fp = compile::fingerprint(&v.to_string());
         self.fp_cache.set_value((rev, fp.clone()));

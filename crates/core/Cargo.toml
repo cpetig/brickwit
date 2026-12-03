@@ -25,4 +25,5 @@ wac-graph = "0.12"
 wasm-bindgen = { version = "0.2", optional = true }
 
 [dev-dependencies]
-wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }
+wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "component-model-async", "std"] }
+futures = "0.3"

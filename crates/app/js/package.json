@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "scripts": {
     "build": "vite build",
-    "test": "node test/run.test.mjs && node test/values.test.mjs && node test/notebook.test.mjs && node test/resources.test.mjs"
+    "test": "node test/run.test.mjs && node test/values.test.mjs && node test/notebook.test.mjs && node test/resources.test.mjs && node --experimental-wasm-jspi test/async.test.mjs"
   },
   "dependencies": {
     "@bytecodealliance/jco": "^1.43.0",

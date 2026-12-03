@@ -1,7 +1,7 @@
 // Blockly-side API for the cmb app. Bundled into one ES module (public/cmb.js).
 import * as Blockly from 'blockly';
-import { runComponent, transpileAndRun } from './run.js';
-import { hue, setTypeInfo, typeInfo } from './blocks.js';
+import { jspiAvailable, runComponent, setStreamCounts as setCounts, stopRun as stopLive, transpileAndRun } from './run.js';
+import { ASYNC_HUE, hue, setTypeInfo, typeInfo } from './blocks.js';
 import { containsResource, defaultText, parseResourceFunc } from './values.js';
 import { NotebookRunner } from './notebook.js';
 import { renderMarkdown as renderMd, renderValue } from './viz.js';
@@ -65,6 +65,16 @@ Blockly.Blocks['cm_return'] = {
   },
 };
 
+Blockly.Blocks['cm_task_return'] = {
+  init() {
+    this.appendValueInput('VALUE').appendField('return (and keep running)');
+    this.setPreviousStatement(true, null);
+    this.setNextStatement(true, null);
+    this.setColour(ASYNC_HUE);
+    this.setTooltip('Async functions only: return the value to the caller now (task.return) and continue with the next blocks, for example to keep writing items into a returned stream. Returning twice traps. For a function without result leave the value empty.');
+  },
+};
+
 /** Generic call of an imported function; inputs ARG0.. are shaped from the signature registry. */
 Blockly.Blocks['cm_call'] = {
   init() {
@@ -89,7 +99,7 @@ Blockly.Blocks['cm_call'] = {
     const head = !rf ? this.func_
       : rf.kind === 'constructor' ? `new ${rf.resource}`
         : `${rf.resource}.${rf.name}${rf.kind === 'static' ? ' (static)' : ''}`;
-    this.appendDummyInput('HEAD').appendField(head);
+    this.appendDummyInput('HEAD').appendField(head + (sig?.async ? ' (async)' : ''));
     if (!sig) {
       this.setPreviousStatement(true, null);
       this.setNextStatement(true, null);
@@ -105,7 +115,7 @@ Blockly.Blocks['cm_call'] = {
       this.setNextStatement(true, null);
     }
     const sigText = `${this.func_}(${sig.params.map((p) => p.name + ': ' + p.type).join(', ')})${sig.result ? ' -> ' + sig.result : ''}`;
-    this.setTooltip((this.iface_ ? this.iface_ + '\n' : '') + sigText + (sig.docs ? '\n' + sig.docs : ''));
+    this.setTooltip((sig.async ? 'async function: waits for the call, only allowed in async functions\n' : '') + (this.iface_ ? this.iface_ + '\n' : '') + sigText + (sig.docs ? '\n' + sig.docs : ''));
   },
 };
 
@@ -330,10 +340,20 @@ export function clearErrors() {
  * Run one export; returns JSON string { result: string|null, err: string|null, log: string[] } (result/err are
  * pretty JSON text). `importsJson` = FuncInfo[] to stub (imports not bound to a wasm source).
  */
-export async function runExport(bytes, targetJson, argsJson, importsJson) {
-  const out = await runComponent(new Uint8Array(bytes), JSON.parse(targetJson), JSON.parse(argsJson), JSON.parse(importsJson), typeInfo.types);
+export async function runExport(bytes, targetJson, argsJson, importsJson, onUpdate) {
+  const upd = onUpdate ? (u) => onUpdate(JSON.stringify(u)) : null;
+  const out = await runComponent(new Uint8Array(bytes), JSON.parse(targetJson), JSON.parse(argsJson), JSON.parse(importsJson), typeInfo.types, upd);
   return JSON.stringify(out);
 }
+
+/** Stop the live stream of the running export (the readable end is dropped; the run then reports 'stopped'). */
+export function stopRun() { stopLive(); }
+
+/** Number of items per stub stream, JSON object { importKey: n }; applies to the next instantiation. */
+export function setStreamCounts(json) { setCounts(JSON.parse(json || '{}')); }
+
+/** True if async components can run here (WebAssembly JSPI). */
+export function asyncSupported() { return jspiAvailable(); }
 
 // ---- notebook cells: one lazily injected workspace per code cell ------------------------------------
 const cellWs = new Map(); // id -> { ws, pending: { state, toolbox }, onChange, observer }

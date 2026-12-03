@@ -65,7 +65,16 @@ struct Ctx {
     /// (design_rev, fingerprint) cache.
     fp_cache: StoredValue<(u64, String)>,
     toolboxes: StoredValue<BTreeMap<String, String>>,
+    /// Live items of a `stream<T>` result (compact text per item; the last ones if there are many).
+    stream_items: RwSignal<Vec<String>>,
+    /// (status, total item count) of the stream result: running | ended | stopped.
+    stream_status: RwSignal<Option<(String, u64)>>,
+    /// Items per stub stream, by import key (default `DEFAULT_STUB_ITEMS`).
+    stub_counts: RwSignal<BTreeMap<String, u32>>,
 }
+
+/// Default number of items of a stub stream (one every 100 ms).
+const DEFAULT_STUB_ITEMS: u32 = 3;
 
 impl Ctx {
     fn new() -> Self {
@@ -99,6 +108,9 @@ impl Ctx {
             built_fp: StoredValue::new(None),
             fp_cache: StoredValue::new((u64::MAX, String::new())),
             toolboxes: StoredValue::new(BTreeMap::new()),
+            stream_items: RwSignal::new(vec![]),
+            stream_status: RwSignal::new(None),
+            stub_counts: RwSignal::new(BTreeMap::new()),
         }
     }
 
@@ -246,6 +258,9 @@ impl Ctx {
     /// FuncInfo JSON of the imports that are not bound to a wasm source (bound ones are satisfied by composition).
     fn stub_imports_json(&self) -> String {
         let bound = self.bindings.get_untracked();
+        js::set_stream_counts(
+            &serde_json::to_string(&self.stub_counts.get_untracked()).unwrap_or_default(),
+        );
         self.analysis
             .with_untracked(|a| {
                 a.as_ref().map(|a| {
@@ -265,6 +280,8 @@ impl Ctx {
         ctx.result.set(None);
         ctx.error.set(None);
         ctx.call_log.set(vec![]);
+        ctx.stream_items.set(vec![]);
+        ctx.stream_status.set(None);
         js::clear_errors();
         ctx.sync_current();
         let key = ctx.run_key.get_untracked();
@@ -272,6 +289,10 @@ impl Ctx {
             ctx.error.set(Some("no export selected".into()));
             return;
         };
+        if info.is_async && !js::async_supported() {
+            ctx.error.set(Some(ASYNC_UNSUPPORTED.into()));
+            return;
+        }
         let bytes = match compile::build(&ctx.snapshot(), &ctx.bindings.get_untracked()) {
             Ok(b) => b,
             Err(e) => {
@@ -298,8 +319,23 @@ impl Ctx {
         let target = serde_json::to_string(&info).unwrap_or_default();
         let args = serde_json::to_string(&ctx.run_args.get_untracked()).unwrap_or_default();
         ctx.busy.set(true);
+        // Live items of a stream result arrive through this callback (it must outlive the run).
+        let on_update = Closure::<dyn FnMut(String)>::new(move |json: String| {
+            if let Ok(u) = serde_json::from_str::<Value>(&json) {
+                ctx.show_stream(&u);
+            }
+        });
         spawn_local(async move {
-            match js::run_export(&bytes, &target, &args, &imports).await {
+            let res = js::run_export(
+                &bytes,
+                &target,
+                &args,
+                &imports,
+                on_update.as_ref().unchecked_ref(),
+            )
+            .await;
+            drop(on_update);
+            match res {
                 Ok(v) => {
                     let parsed: Value = v
                         .as_string()
@@ -307,9 +343,17 @@ impl Ctx {
                         .unwrap_or(Value::Null);
                     let r = parsed["result"].as_str().map(str::to_string);
                     let err = parsed["err"].as_str().map(str::to_string);
+                    if parsed["stream"].is_object() {
+                        ctx.show_stream(&parsed["stream"]);
+                    }
                     ctx.result.set(Some(match (r, err) {
                         (_, Some(e)) => format!("{} returned err: {e}", info.key),
                         (Some(r), _) => format!("{} = {r}", info.key),
+                        (None, None) if parsed["stream"].is_object() => format!(
+                            "{} = {}",
+                            info.key,
+                            info.result.as_deref().unwrap_or("stream")
+                        ),
                         (None, None) => format!("{} returned (no value)", info.key),
                     }));
                     let log = parsed["log"]
@@ -336,6 +380,23 @@ impl Ctx {
             }
             ctx.busy.set(false);
         });
+    }
+
+    /// Show a stream update `{items, count, status}` from JS (live while the status is `running`).
+    fn show_stream(&self, u: &Value) {
+        let items = u["items"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.stream_items.set(items);
+        self.stream_status.set(Some((
+            u["status"].as_str().unwrap_or("running").to_string(),
+            u["count"].as_u64().unwrap_or(0),
+        )));
     }
 
     fn add_source(&self, s: Source) {
@@ -542,10 +603,12 @@ fn App() -> impl IntoView {
                     .unsupported_reason
                     .clone()
                     .unwrap_or_else(|| e.docs.clone());
+                let is_async = e.is_async;
                 view! {
                     <button class="tab" class:active=active disabled=!e.supported title=title
                         on:click=move |_| ctx.show(Some(key.clone()))>
                         {e.key.clone()}
+                        {is_async.then(|| view! { <span class="badge-async" title="async function">"async"</span> })}
                     </button>
                 }
             })
@@ -604,6 +667,55 @@ fn App() -> impl IntoView {
     let needs_notebook = move || {
         ctx.export_info(&ctx.run_key.get())
             .is_some_and(|e| e.params.iter().any(|p| js::has_resource(&p.ty)))
+    };
+
+    // Async exports need WebAssembly JSPI in the browser (see ASYNC_UNSUPPORTED).
+    let async_blocked = move || {
+        ctx.export_info(&ctx.run_key.get())
+            .is_some_and(|e| e.is_async)
+            && !js::async_supported()
+    };
+
+    // Stub streams: number of items of each unbound import that returns a stream.
+    let stub_view = move || {
+        let bound = ctx.bindings.get();
+        let counts = ctx.stub_counts.get();
+        ctx.analysis
+            .get()
+            .map(|a| a.imports)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| {
+                f.result.as_deref().is_some_and(|r| r.contains("stream"))
+                    && !f.iface.as_ref().is_some_and(|i| bound.contains_key(i))
+            })
+            .map(|f| {
+                let key = f.key.clone();
+                let n = counts.get(&key).copied().unwrap_or(DEFAULT_STUB_ITEMS);
+                view! {
+                    <div class="binding stub-stream">
+                        <label title=key.clone()>{key.clone()}</label>
+                        <input class="stub-count" type="number" min="0" prop:value=n.to_string()
+                            data-key=key.clone()
+                            on:input=move |ev| {
+                                let v = event_target_value(&ev).parse::<u32>().unwrap_or(DEFAULT_STUB_ITEMS);
+                                ctx.stub_counts.update(|m| { m.insert(key.clone(), v); });
+                                ctx.design_rev.update(|r| *r += 1);
+                            } />
+                        <span class="note">"items, one per 100 ms"</span>
+                    </div>
+                }
+            })
+            .collect_view()
+    };
+    let has_stub_streams = move || {
+        let bound = ctx.bindings.get();
+        ctx.analysis.get().is_some_and(|a| {
+            a.imports.iter().any(|f| {
+                f.result.as_deref().is_some_and(|r| r.contains("stream"))
+                    && !f.iface.as_ref().is_some_and(|i| bound.contains_key(i))
+            })
+        })
     };
 
     // One state type picker per exported resource (`Project.resource_state`).
@@ -767,17 +879,34 @@ fn App() -> impl IntoView {
                         <h2>"Resource state types"</h2>
                         {resource_view}
                     </div>
+                    <div id="stub-streams" class:hidden=move || !has_stub_streams()>
+                        <h2>"Stub streams"</h2>
+                        {stub_view}
+                    </div>
                     <h2>"Run"</h2>
                     <select id="run-export" on:change=move |ev| ctx.set_run_key(event_target_value(&ev))>{export_options}</select>
                     <div id="run-params">{run_inputs}</div>
                     <div>
-                        <button id="run" on:click=move |_| ctx.run() disabled=move || ctx.busy.get() || needs_notebook()>"Build & Run"</button>
+                        <button id="run" on:click=move |_| ctx.run() disabled=move || ctx.busy.get() || needs_notebook() || async_blocked()>"Build & Run"</button>
+                        <button id="stop" on:click=move |_| js::stop_run()
+                            class:hidden=move || ctx.stream_status.get().is_none_or(|(s, _)| s != "running")>"Stop"</button>
                         <button id="download" on:click=download_wasm disabled=move || ctx.wasm.get().is_none()>"Download .wasm"</button>
                     </div>
                     <div id="run-note" class="note" class:hidden=move || !needs_notebook()>
                         "This export takes a resource handle, which cannot be typed in. Run it from the Test notebook: create the resource there and pass it on."
                     </div>
+                    <div id="async-note" class="note" class:hidden=move || !async_blocked()>{ASYNC_UNSUPPORTED}</div>
                     <div id="result" class="result">{move || ctx.result.get()}</div>
+                    <div id="stream" class="stream" class:hidden=move || ctx.stream_status.get().is_none()>
+                        <div id="stream-status" class="note">{move || ctx.stream_status.get().map(|(s, n)| {
+                            let shown = ctx.stream_items.with(Vec::len) as u64;
+                            let tail = if n > shown { format!(" (showing the last {shown})") } else { String::new() };
+                            format!("stream {s}: {n} item{}{tail}", if n == 1 { "" } else { "s" })
+                        })}</div>
+                        <ol id="stream-items" start=move || (ctx.stream_status.get().map_or(0, |(_, n)| n).saturating_sub(ctx.stream_items.with(Vec::len) as u64) + 1).to_string()>
+                            {move || ctx.stream_items.get().into_iter().map(|l| view! { <li>{l}</li> }).collect_view()}
+                        </ol>
+                    </div>
                     <div id="error" class="error">{move || ctx.error.get()}</div>
                     <h2>"Import call log"</h2>
                     <ol id="calllog">
@@ -788,6 +917,11 @@ fn App() -> impl IntoView {
         </div>
     }
 }
+
+/// Shown when an async export cannot run in this browser (jco needs WebAssembly JSPI for the component-model async ABI).
+const ASYNC_UNSUPPORTED: &str = "This is an async export: it runs outside the browser only (e.g. wasmtime with component-model-async). \
+This browser lacks WebAssembly JSPI, which jco needs to run async components in the page (Chrome 137+ works). \
+Build, analysis and download still work.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum ArgKind {

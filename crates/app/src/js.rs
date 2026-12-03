@@ -30,7 +30,17 @@ extern "C" {
         target_json: &str,
         args_json: &str,
         imports_json: &str,
+        on_update: &js_sys::Function,
     ) -> Result<JsValue, JsValue>;
+    /// Stop the live stream of the running export.
+    #[wasm_bindgen(js_name = stopRun)]
+    pub fn stop_run();
+    /// Items per stub stream, JSON `{importKey: n}` (applies to the next instantiation).
+    #[wasm_bindgen(js_name = setStreamCounts)]
+    pub fn set_stream_counts(json: &str);
+    /// True if async components can run in this browser (WebAssembly JSPI).
+    #[wasm_bindgen(js_name = asyncSupported)]
+    pub fn async_supported() -> bool;
     #[wasm_bindgen(js_name = pickFile)]
     pub async fn pick_file(accept: &str) -> JsValue;
     // ---- notebook ----

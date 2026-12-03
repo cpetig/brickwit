@@ -4,15 +4,16 @@ use crate::analysis::FuncInfo;
 use crate::error::{CompileError, Result};
 use crate::ir::{FuncDecl, FuncKind, Resources, Signature};
 use crate::project::{Source, SourceKind, decode_base64};
-use crate::types::{Named, Resource, Ty, TypeDef, TypeTable};
+use crate::types::{Anchor, Named, Resource, Ty, TypeDef, TypeTable};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use wit_component::{
     ComponentEncoder, DecodedWasm, StringEncoding, WitPrinter, decode, embed_component_metadata,
 };
 use wit_parser::{
-    FunctionKind, Handle, InterfaceId, Resolve, Type, TypeDefKind, TypeId, TypeOwner,
-    UnresolvedPackageGroup, WorldId, WorldItem,
+    FunctionKind, FutureIntrinsic, Handle, InterfaceId, LiftLowerAbi, ManglingAndAbi, Resolve,
+    StreamIntrinsic, Type, TypeDefKind, TypeId, TypeOwner, UnresolvedPackageGroup, WasmImport,
+    WorldId, WorldItem, WorldKey,
 };
 
 fn wit_err(source: &str, e: impl std::fmt::Display) -> CompileError {
@@ -205,7 +206,13 @@ impl<'a> World<'a> {
                     }
                     WorldItem::Interface { id, .. } => {
                         for f in resolve.interfaces[*id].functions.values() {
-                            w.add(&mut conv, is_export, Some(&iface_name), f, &mut res_funcs)?;
+                            w.add(
+                                &mut conv,
+                                is_export,
+                                Some((key, &iface_name)),
+                                f,
+                                &mut res_funcs,
+                            )?;
                         }
                         // Also the types the interface defines (unsupported ones are skipped).
                         for t in resolve.interfaces[*id].types.values() {
@@ -282,11 +289,14 @@ impl<'a> World<'a> {
         &mut self,
         conv: &mut Converter,
         is_export: bool,
-        iface: Option<&str>,
+        iface: Option<(&WorldKey, &str)>,
         f: &wit_parser::Function,
         res_funcs: &mut Vec<(String, FuncKind, String)>,
     ) -> Result<()> {
-        let (decl, info) = describe(conv, iface, f)?;
+        let (decl, info) = describe(conv, iface.map(|(_, n)| n), f)?;
+        if decl.sig.is_ok() {
+            conv.anchors(iface.map(|(k, _)| k), is_export, f);
+        }
         if let Some(r) = &decl.resource {
             res_funcs.push((r.key.clone(), decl.kind, decl.key()));
         }
@@ -350,6 +360,72 @@ struct Converter<'a> {
     iface_names: HashMap<InterfaceId, String>,
     /// Defining interface of each resource key.
     owners: HashMap<String, InterfaceId>,
+}
+
+impl Converter<'_> {
+    /// Records the canonical built-ins of the stream and future types in `f`'s signature
+    /// (the first function that mentions a type provides them).
+    fn anchors(&mut self, key: Option<&WorldKey>, exported: bool, f: &wit_parser::Function) {
+        let resolve = self.resolve;
+        for id in f.find_futures_and_streams(resolve) {
+            let Ok(ty) = self.convert(&Type::Id(id)) else {
+                continue;
+            };
+            if self.table.anchors.contains_key(&ty.key()) {
+                continue;
+            }
+            let mangling = ManglingAndAbi::Legacy(LiftLowerAbi::Sync);
+            let name = |intrinsic: u8, async_: bool| {
+                let import = match &resolve.types[id].kind {
+                    TypeDefKind::Stream(_) => WasmImport::StreamIntrinsic {
+                        interface: key,
+                        func: f,
+                        ty: Some(id),
+                        intrinsic: match intrinsic {
+                            0 => StreamIntrinsic::New,
+                            1 => StreamIntrinsic::Read,
+                            2 => StreamIntrinsic::Write,
+                            3 => StreamIntrinsic::DropReadable,
+                            4 => StreamIntrinsic::DropWritable,
+                            _ => StreamIntrinsic::CancelRead,
+                        },
+                        exported,
+                        async_,
+                    },
+                    _ => WasmImport::FutureIntrinsic {
+                        interface: key,
+                        func: f,
+                        ty: Some(id),
+                        intrinsic: match intrinsic {
+                            0 => FutureIntrinsic::New,
+                            1 => FutureIntrinsic::Read,
+                            2 => FutureIntrinsic::Write,
+                            3 => FutureIntrinsic::DropReadable,
+                            4 => FutureIntrinsic::DropWritable,
+                            _ => FutureIntrinsic::CancelRead,
+                        },
+                        exported,
+                        async_,
+                    },
+                };
+                resolve.wasm_import_name(mangling, import)
+            };
+            let (module, new) = name(0, false);
+            self.table.anchors.insert(
+                ty.key(),
+                Anchor {
+                    module,
+                    exported,
+                    new,
+                    read: name(1, true).1,
+                    write: name(2, true).1,
+                    drop_readable: name(3, false).1,
+                    drop_writable: name(4, false).1,
+                    cancel_read: name(5, false).1,
+                },
+            );
+        }
+    }
 }
 
 impl Converter<'_> {
@@ -505,13 +581,10 @@ impl Converter<'_> {
             TypeDefKind::Handle(Handle::Borrow(_)) => {
                 return Err("borrow handles are only supported as direct parameters".into());
             }
-            TypeDefKind::Future(_) | TypeDefKind::Stream(_) => {
-                return Err("`future` and `stream` are not supported yet".into());
-            }
+            TypeDefKind::Future(t) => Ty::Future(self.opt(t)?),
+            TypeDefKind::Stream(t) => Ty::Stream(self.opt(t)?),
             TypeDefKind::Map(..) => return Err("`map` is not supported yet".into()),
-            TypeDefKind::FixedLengthList(..) => {
-                return Err("fixed-length lists are not supported yet".into());
-            }
+            TypeDefKind::FixedLengthList(t, n) => Ty::FixedList(Rc::new(self.convert(t)?), *n),
             TypeDefKind::Unknown => return Err("unknown type".into()),
         })
     }
@@ -574,10 +647,12 @@ fn describe(
     };
 
     let (kind, resource_ty) = match &f.kind {
-        FunctionKind::Freestanding => (FuncKind::Freestanding, None),
+        FunctionKind::Freestanding | FunctionKind::AsyncFreestanding => {
+            (FuncKind::Freestanding, None)
+        }
         FunctionKind::Constructor(r) => (FuncKind::Constructor, Some(*r)),
-        FunctionKind::Method(r) => (FuncKind::Method, Some(*r)),
-        FunctionKind::Static(r) => (FuncKind::Static, Some(*r)),
+        FunctionKind::Method(r) | FunctionKind::AsyncMethod(r) => (FuncKind::Method, Some(*r)),
+        FunctionKind::Static(r) | FunctionKind::AsyncStatic(r) => (FuncKind::Static, Some(*r)),
         // unsupported kinds, see `unsupported_kind`
         _ => (FuncKind::Freestanding, None),
     };
@@ -585,12 +660,18 @@ fn describe(
         FunctionKind::Freestanding
         | FunctionKind::Constructor(_)
         | FunctionKind::Method(_)
-        | FunctionKind::Static(_) => None,
-        FunctionKind::AsyncFreestanding
+        | FunctionKind::Static(_)
+        | FunctionKind::AsyncFreestanding
         | FunctionKind::AsyncMethod(_)
-        | FunctionKind::AsyncStatic(_) => Some("async functions not supported yet"),
+        | FunctionKind::AsyncStatic(_) => None,
         _ => Some("property getters and setters are not supported yet"),
     };
+    let is_async = matches!(
+        f.kind,
+        FunctionKind::AsyncFreestanding
+            | FunctionKind::AsyncMethod(_)
+            | FunctionKind::AsyncStatic(_)
+    );
     let resource = match resource_ty {
         Some(r) => Some(conv.resource(r).map_err(CompileError::new)?),
         None => None,
@@ -609,6 +690,7 @@ fn describe(
         name: f.name.clone(),
         kind,
         resource,
+        is_async,
         sig,
     };
     let info = FuncInfo {
@@ -622,6 +704,7 @@ fn describe(
         unsupported_reason: decl.sig.as_ref().err().cloned(),
         resource: decl.resource.as_ref().map(|r| r.key.clone()),
         kind: decl.kind.as_str(),
+        is_async,
     };
     Ok((decl, info))
 }
