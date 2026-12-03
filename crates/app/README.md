@@ -1,4 +1,4 @@
-# cmb-app
+# brickwit-app
 
 Leptos (CSR) front end. Blockly and jco stay in JavaScript (`js/`), bundled with Vite into
 `public/cmb.js` (+ jco's wasm assets), which trunk copies into `dist/`.

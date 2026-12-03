@@ -1,4 +1,4 @@
-//! `cmb-core`: compiles Blockly workspaces into a WebAssembly component.
+//! `brickwit-core`: compiles Blockly workspaces into a WebAssembly component.
 //!
 //! Pipeline: WIT sources ([`project`], [`component`]) + Blockly JSON ([`blockly`]) ->
 //! typed IR ([`ir`], via [`typeck`]) -> core wasm ([`codegen`]) -> component.

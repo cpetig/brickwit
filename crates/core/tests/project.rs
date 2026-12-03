@@ -1,7 +1,7 @@
 //! M2 tests: multi-source projects, analysis, imports and interface exports, run with
 //! wasmtime against host imports that record their calls.
 
-use cmb_core::{CompileError, Project, Source, analyze, compile_project};
+use brickwit_core::{CompileError, Project, Source, analyze, compile_project};
 use serde_json::{Value, json};
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Engine, Store};
@@ -507,7 +507,7 @@ fn m1_compile_still_takes_bare_world_name() {
             arith("a", "ADD", param("p", "a"), param("q", "b")),
         )],
     );
-    let bytes = cmb_core::compile(wit, "demo", &[&ws.to_string()]).unwrap();
+    let bytes = brickwit_core::compile(wit, "demo", &[&ws.to_string()]).unwrap();
     run(
         &bytes,
         |_| {},

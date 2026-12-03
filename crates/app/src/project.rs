@@ -1,5 +1,5 @@
 //! Initial/demo project and workspace templates.
-use cmb_core::{Project, Source};
+use brickwit_core::{Project, Source};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

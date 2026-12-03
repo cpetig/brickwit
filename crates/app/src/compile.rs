@@ -1,6 +1,6 @@
-//! Single integration point with `cmb-core` (analysis, compilation), plus browser helpers
+//! Single integration point with `brickwit-core` (analysis, compilation), plus browser helpers
 //! (download, localStorage).
-use cmb_core::{Analysis, Project};
+use brickwit_core::{Analysis, Project};
 use wasm_bindgen::JsCast;
 
 pub struct Failure {
@@ -8,8 +8,8 @@ pub struct Failure {
     pub block_id: Option<String>,
 }
 
-impl From<cmb_core::CompileError> for Failure {
-    fn from(e: cmb_core::CompileError) -> Self {
+impl From<brickwit_core::CompileError> for Failure {
+    fn from(e: brickwit_core::CompileError) -> Self {
         Failure {
             message: e.message,
             block_id: e.block_id,
@@ -18,11 +18,11 @@ impl From<cmb_core::CompileError> for Failure {
 }
 
 pub fn analyze(project: &Project) -> Result<Analysis, Failure> {
-    Ok(cmb_core::analyze(project)?)
+    Ok(brickwit_core::analyze(project)?)
 }
 
 pub fn compile_project(project: &Project) -> Result<Vec<u8>, Failure> {
-    Ok(cmb_core::compile_project(project)?)
+    Ok(brickwit_core::compile_project(project)?)
 }
 
 pub fn download(name: &str, mime: &str, bytes: &[u8]) {

@@ -1,5 +1,5 @@
 [package]
-name = "cmb-core"
+name = "brickwit-core"
 description = "Compiles Blockly workspaces into WebAssembly components"
 edition.workspace = true
 version.workspace = true

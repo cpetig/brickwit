@@ -46,7 +46,7 @@ depend on each other in any order — core resolves them regardless of order
 - Import identity: `{ "iface": "ns:pkg/iface@ver" | null, "func": "name" }`
   (`iface: null` = world-level imported function).
 
-## Core API (crate `cmb-core`)
+## Core API (crate `brickwit-core`)
 
 ```rust
 pub fn analyze(project: &Project) -> Result<Analysis, CompileError>;   // project.workspaces ignored

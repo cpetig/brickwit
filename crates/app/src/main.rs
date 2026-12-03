@@ -2,7 +2,7 @@ mod compile;
 mod js;
 mod project;
 
-use cmb_core::{Analysis, FuncInfo, Project, Source, SourceKind};
+use brickwit_core::{Analysis, FuncInfo, Project, Source, SourceKind};
 use leptos::{mount::mount_to_body, prelude::*, task::spawn_local};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -537,7 +537,7 @@ fn App() -> impl IntoView {
     view! {
         <div class="app">
             <header>
-                <h1>"cm-blockly \u{2013} Blockly to WebAssembly components"</h1>
+                <h1>"brickwit \u{2013} Blockly to WebAssembly components"</h1>
                 <span class="spacer"></span>
                 <button id="save-project" on:click=save_project>"Save project"</button>
                 <button id="open-project" on:click=open_project>"Open project"</button>

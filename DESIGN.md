@@ -1,4 +1,4 @@
-# cm-blockly — Design WebAssembly components visually
+# brickwit — Design WebAssembly components visually
 
 Status: draft (2026-12-03)
 

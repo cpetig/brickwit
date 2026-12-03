@@ -1,5 +1,5 @@
 [package]
-name = "cmb-app"
+name = "brickwit-app"
 description = "Browser UI: Blockly workspace to WebAssembly component"
 edition.workspace = true
 version.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 leptos = { version = "0.8", features = ["csr"] }
-cmb-core = { path = "../core", features = ["wasm-bindgen"] }
+brickwit-core = { path = "../core", features = ["wasm-bindgen"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

@@ -4,8 +4,8 @@
 
 ```
 Cargo.toml            # [workspace] members = ["crates/core", "crates/app"], resolver = "3", edition 2024
-crates/core/          # package name: cmb-core   (lib, no UI deps, must build for native AND wasm32-unknown-unknown)
-crates/app/           # package name: cmb-app    (Leptos CSR, built with trunk)
+crates/core/          # package name: brickwit-core   (lib, no UI deps, must build for native AND wasm32-unknown-unknown)
+crates/app/           # package name: brickwit-app    (Leptos CSR, built with trunk)
 crates/app/js/        # npm project: blockly, @bytecodealliance/jco, @bytecodealliance/preview2-shim (bundled for the page)
 ```
 
@@ -23,7 +23,7 @@ world demo {
 
 M1 supports exported functions whose params/result are among: `bool, s32, s64, u32, u64, f32, f64` (flat, no memory needed). Core must take the WIT text as input (not hard-code it) so M2 can generalize; the app passes the text above.
 
-## Core API (crate `cmb-core`)
+## Core API (crate `brickwit-core`)
 
 ```rust
 /// wit: WIT source text; world: world name; workspaces: one Blockly workspace JSON
@@ -66,7 +66,7 @@ Statement chaining uses Blockly's `next: {block: ...}`. Missing inputs → Compi
 
 ## Tests (core)
 
-`cargo test -p cmb-core` builds components from hand-written workspace JSON fixtures (`crates/core/tests/fixtures/*.json`) and runs them with `wasmtime` (dev-dependency, component model, `Func::call` via `typed_func`) — e.g. calc(a,b) = if a > b { a - b } else { b - a }, a while-loop sum, and error cases (type mismatch, missing input) asserting the block id.
+`cargo test -p brickwit-core` builds components from hand-written workspace JSON fixtures (`crates/core/tests/fixtures/*.json`) and runs them with `wasmtime` (dev-dependency, component model, `Func::call` via `typed_func`) — e.g. calc(a,b) = if a > b { a - b } else { b - a }, a while-loop sum, and error cases (type mismatch, missing input) asserting the block id.
 
 ## App (M1)
 

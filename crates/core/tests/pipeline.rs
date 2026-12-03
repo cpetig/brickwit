@@ -1,6 +1,6 @@
 //! End-to-end tests: Blockly JSON fixtures -> component -> run with wasmtime.
 
-use cmb_core::{CompileError, compile};
+use brickwit_core::{CompileError, compile};
 use wasmtime::component::{
     Component, ComponentNamedList, Instance, Lift, Linker, Lower, TypedFunc,
 };
