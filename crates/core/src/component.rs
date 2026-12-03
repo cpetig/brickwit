@@ -2,16 +2,17 @@
 
 use crate::analysis::FuncInfo;
 use crate::error::{CompileError, Result};
-use crate::ir::{FuncDecl, Signature};
+use crate::ir::{FuncDecl, FuncKind, Resources, Signature};
 use crate::project::{Source, SourceKind, decode_base64};
-use crate::types::{Named, Ty, TypeDef, TypeTable};
+use crate::types::{Named, Resource, Ty, TypeDef, TypeTable};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use wit_component::{
     ComponentEncoder, DecodedWasm, StringEncoding, WitPrinter, decode, embed_component_metadata,
 };
 use wit_parser::{
-    FunctionKind, Resolve, Type, TypeDefKind, TypeId, TypeOwner, UnresolvedPackageGroup, WorldId,
-    WorldItem,
+    FunctionKind, Handle, InterfaceId, Resolve, Type, TypeDefKind, TypeId, TypeOwner,
+    UnresolvedPackageGroup, WorldId, WorldItem,
 };
 
 fn wit_err(source: &str, e: impl std::fmt::Display) -> CompileError {
@@ -147,6 +148,19 @@ pub struct World<'a> {
     pub import_info: Vec<FuncInfo>,
     /// Named types reachable from the world.
     pub types: TypeTable,
+    /// Every resource of the world's interfaces.
+    pub resources: Vec<ResourceDecl>,
+}
+
+/// A resource and its functions (as keys of `exports` / `imports`, `iface#func`).
+#[derive(Debug, Clone)]
+pub struct ResourceDecl {
+    pub ty: Rc<Resource>,
+    /// The world exports the interface that defines the resource (we implement it).
+    pub exported: bool,
+    pub constructor: Option<String>,
+    pub methods: Vec<String>,
+    pub statics: Vec<String>,
 }
 
 impl<'a> World<'a> {
@@ -159,20 +173,39 @@ impl<'a> World<'a> {
             export_info: Vec::new(),
             import_info: Vec::new(),
             types: TypeTable::default(),
+            resources: Vec::new(),
         };
+        let world = &resolve.worlds[id];
         let mut conv = Converter {
             resolve,
             table: TypeTable::default(),
+            iface_names: HashMap::new(),
+            owners: HashMap::new(),
         };
-        let world = &resolve.worlds[id];
+        let mut exported_ifaces = HashSet::new();
+        for (is_export, items) in [(true, &world.exports), (false, &world.imports)] {
+            for (key, item) in items {
+                if let WorldItem::Interface { id, .. } = item {
+                    conv.iface_names
+                        .entry(*id)
+                        .or_insert_with(|| resolve.name_world_key(key));
+                    if is_export {
+                        exported_ifaces.insert(*id);
+                    }
+                }
+            }
+        }
+        let mut res_funcs: Vec<(String, FuncKind, String)> = Vec::new();
         for (is_export, items) in [(true, &world.exports), (false, &world.imports)] {
             for (key, item) in items {
                 let iface_name = resolve.name_world_key(key);
                 match item {
-                    WorldItem::Function(f) => w.add(&mut conv, is_export, None, f)?,
+                    WorldItem::Function(f) => {
+                        w.add(&mut conv, is_export, None, f, &mut res_funcs)?;
+                    }
                     WorldItem::Interface { id, .. } => {
                         for f in resolve.interfaces[*id].functions.values() {
-                            w.add(&mut conv, is_export, Some(&iface_name), f)?;
+                            w.add(&mut conv, is_export, Some(&iface_name), f, &mut res_funcs)?;
                         }
                         // Also the types the interface defines (unsupported ones are skipped).
                         for t in resolve.interfaces[*id].types.values() {
@@ -185,8 +218,64 @@ impl<'a> World<'a> {
                 }
             }
         }
+        w.resources = conv
+            .table
+            .resources
+            .values()
+            .map(|r| {
+                let mut d = ResourceDecl {
+                    ty: r.clone(),
+                    exported: conv
+                        .owners
+                        .get(&r.key)
+                        .is_some_and(|i| exported_ifaces.contains(i)),
+                    constructor: None,
+                    methods: Vec::new(),
+                    statics: Vec::new(),
+                };
+                for (_, kind, func) in res_funcs.iter().filter(|(k, ..)| *k == r.key) {
+                    match kind {
+                        FuncKind::Constructor => d.constructor = Some(func.clone()),
+                        FuncKind::Method => d.methods.push(func.clone()),
+                        FuncKind::Static => d.statics.push(func.clone()),
+                        FuncKind::Freestanding => {}
+                    }
+                }
+                d
+            })
+            .collect();
         w.types = conv.table;
         Ok(w)
+    }
+
+    /// The resources a module compiled for this world implements (exported ones, with the
+    /// state type chosen in `states`: resource key -> type key) and uses.
+    pub fn module_resources(&self, states: &BTreeMap<String, String>) -> Result<Resources> {
+        let mut out = Resources::default();
+        for d in &self.resources {
+            if !d.exported {
+                out.imported.push(d.ty.clone());
+                continue;
+            }
+            let key = &d.ty.key;
+            let text = states.get(key).filter(|t| !t.trim().is_empty()).ok_or_else(|| {
+                CompileError::new(format!(
+                    "exported resource '{key}' has no state type: choose one in the project's resource_state"
+                ))
+            })?;
+            let ty = self.types.parse(text).map_err(|e| {
+                CompileError::new(format!(
+                    "state type '{text}' of resource '{key}' is invalid: {e}"
+                ))
+            })?;
+            if matches!(ty, Ty::Borrow(_)) {
+                return Err(CompileError::new(format!(
+                    "state type of resource '{key}' cannot be a borrow"
+                )));
+            }
+            out.exported.push((d.ty.clone(), ty));
+        }
+        Ok(out)
     }
 
     fn add(
@@ -195,8 +284,12 @@ impl<'a> World<'a> {
         is_export: bool,
         iface: Option<&str>,
         f: &wit_parser::Function,
+        res_funcs: &mut Vec<(String, FuncKind, String)>,
     ) -> Result<()> {
         let (decl, info) = describe(conv, iface, f)?;
+        if let Some(r) = &decl.resource {
+            res_funcs.push((r.key.clone(), decl.kind, decl.key()));
+        }
         if is_export {
             self.exports.push(decl);
             self.export_info.push(info);
@@ -253,6 +346,10 @@ fn type_text(resolve: &Resolve, ty: &Type) -> Result<String> {
 struct Converter<'a> {
     resolve: &'a Resolve,
     table: TypeTable,
+    /// Name of each interface of the world as the core module names it.
+    iface_names: HashMap<InterfaceId, String>,
+    /// Defining interface of each resource key.
+    owners: HashMap<String, InterfaceId>,
 }
 
 impl Converter<'_> {
@@ -311,6 +408,54 @@ impl Converter<'_> {
         Ty::Named(named)
     }
 
+    /// Like [`Self::convert`] for a parameter type, where `borrow<R>` is allowed.
+    fn convert_param(&mut self, t: &Type) -> std::result::Result<Ty, String> {
+        if let Type::Id(id) = t
+            && let TypeDefKind::Handle(Handle::Borrow(r)) = &self.resolve.types[*id].kind
+        {
+            return Ok(Ty::Borrow(self.resource(*r)?));
+        }
+        self.convert(t)
+    }
+
+    /// The resource that `id` (a resource or an alias of one) stands for.
+    fn resource(&mut self, mut id: TypeId) -> std::result::Result<Rc<Resource>, String> {
+        let resolve = self.resolve;
+        loop {
+            match &resolve.types[id].kind {
+                TypeDefKind::Resource => break,
+                TypeDefKind::Type(Type::Id(next)) => id = *next,
+                _ => return Err("a handle must refer to a resource".into()),
+            }
+        }
+        let td = &resolve.types[id];
+        let TypeOwner::Interface(iface) = td.owner else {
+            return Err("resources defined outside an interface are not supported yet".into());
+        };
+        let name = td.name.clone().unwrap_or_default();
+        let iface_name = self
+            .iface_names
+            .get(&iface)
+            .cloned()
+            .or_else(|| resolve.id_of(iface))
+            .unwrap_or_else(|| "anonymous".to_owned());
+        let key = format!("{iface_name}#{name}");
+        self.owners.insert(key.clone(), iface);
+        Ok(self
+            .table
+            .resources
+            .entry(key.clone())
+            .or_insert_with(|| {
+                Rc::new(Resource {
+                    key,
+                    name,
+                    docs: td.docs.contents.clone().unwrap_or_default(),
+                    iface: iface_name,
+                })
+            })
+            .clone())
+    }
+
     fn convert_id(&mut self, id: TypeId) -> std::result::Result<Ty, String> {
         let resolve = self.resolve;
         let td = &resolve.types[id];
@@ -355,8 +500,10 @@ impl Converter<'_> {
             TypeDefKind::Result(r) => Ty::Result(self.opt(&r.ok)?, self.opt(&r.err)?),
             TypeDefKind::List(t) => Ty::List(Rc::new(self.convert(t)?)),
             TypeDefKind::Type(t) => self.convert(t)?,
-            TypeDefKind::Resource | TypeDefKind::Handle(_) => {
-                return Err("resources and handles are not supported yet".into());
+            TypeDefKind::Resource => Ty::Resource(self.resource(id)?),
+            TypeDefKind::Handle(Handle::Own(r)) => Ty::Resource(self.resource(*r)?),
+            TypeDefKind::Handle(Handle::Borrow(_)) => {
+                return Err("borrow handles are only supported as direct parameters".into());
             }
             TypeDefKind::Future(_) | TypeDefKind::Stream(_) => {
                 return Err("`future` and `stream` are not supported yet".into());
@@ -379,8 +526,13 @@ fn describe(
     let result = f.result.as_ref();
 
     // Converts a type or explains why it is unsupported.
-    let mut convert = |t: &Type| -> std::result::Result<Ty, String> {
-        conv.convert(t).map_err(|why| {
+    let mut convert = |t: &Type, param: bool| -> std::result::Result<Ty, String> {
+        let converted = if param {
+            conv.convert_param(t)
+        } else {
+            conv.convert(t)
+        };
+        converted.map_err(|why| {
             format!(
                 "type `{}` not supported yet: {why}",
                 type_text(resolve, t).unwrap_or_default()
@@ -391,7 +543,7 @@ fn describe(
     let mut converted = Vec::new();
     let mut failure = None;
     for p in &f.params {
-        let text = match convert(&p.ty) {
+        let text = match convert(&p.ty, true) {
             Ok(ty) => {
                 converted.push((p.name.clone(), ty.clone()));
                 ty.key()
@@ -409,7 +561,7 @@ fn describe(
     let mut result_ty = None;
     let result_info = match result {
         None => None,
-        Some(t) => Some(match convert(t) {
+        Some(t) => Some(match convert(t, false) {
             Ok(ty) => {
                 result_ty = Some(ty.clone());
                 ty.key()
@@ -421,19 +573,42 @@ fn describe(
         }),
     };
 
-    let sig = match (&f.kind, failure) {
-        (FunctionKind::Freestanding, None) => Ok(Signature {
+    let (kind, resource_ty) = match &f.kind {
+        FunctionKind::Freestanding => (FuncKind::Freestanding, None),
+        FunctionKind::Constructor(r) => (FuncKind::Constructor, Some(*r)),
+        FunctionKind::Method(r) => (FuncKind::Method, Some(*r)),
+        FunctionKind::Static(r) => (FuncKind::Static, Some(*r)),
+        // unsupported kinds, see `unsupported_kind`
+        _ => (FuncKind::Freestanding, None),
+    };
+    let unsupported_kind = match &f.kind {
+        FunctionKind::Freestanding
+        | FunctionKind::Constructor(_)
+        | FunctionKind::Method(_)
+        | FunctionKind::Static(_) => None,
+        FunctionKind::AsyncFreestanding
+        | FunctionKind::AsyncMethod(_)
+        | FunctionKind::AsyncStatic(_) => Some("async functions not supported yet"),
+        _ => Some("property getters and setters are not supported yet"),
+    };
+    let resource = match resource_ty {
+        Some(r) => Some(conv.resource(r).map_err(CompileError::new)?),
+        None => None,
+    };
+    let sig = match (unsupported_kind, failure) {
+        (Some(why), _) => Err(why.to_owned()),
+        (None, Some(e)) => Err(e),
+        (None, None) => Ok(Signature {
             params: converted,
             result: result_ty,
         }),
-        (FunctionKind::Freestanding, Some(e)) => Err(e),
-        (FunctionKind::AsyncFreestanding, _) => Err("async functions not supported yet".to_owned()),
-        _ => Err("resource methods not supported yet".to_owned()),
     };
 
     let decl = FuncDecl {
         iface: iface.map(str::to_owned),
         name: f.name.clone(),
+        kind,
+        resource,
         sig,
     };
     let info = FuncInfo {
@@ -445,6 +620,8 @@ fn describe(
         docs: f.docs.contents.clone().unwrap_or_default(),
         supported: decl.sig.is_ok(),
         unsupported_reason: decl.sig.as_ref().err().cloned(),
+        resource: decl.resource.as_ref().map(|r| r.key.clone()),
+        kind: decl.kind.as_str(),
     };
     Ok((decl, info))
 }

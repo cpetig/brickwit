@@ -26,7 +26,7 @@ pub use notebook::{Cell, CellAnalysis, Notebook, analyze_cell, compile_cell};
 pub use project::{Project, Source, SourceKind};
 
 use component::World;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Compiles the workspaces of `project` (one per export key) into a component for its world.
 pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
@@ -46,7 +46,7 @@ pub fn compile_project(project: &Project) -> Result<Vec<u8>, CompileError> {
                 .map_err(|e| CompileError::new(format!("invalid workspace JSON: {e}")))
         })
         .collect::<Result<Vec<blockly::Workspace>, _>>()?;
-    compile_workspaces_in(&world, &workspaces)
+    compile_workspaces_in(&world, &workspaces, &project.resource_state)
 }
 
 /// Compiles the project and composes the result with the wasm sources bound to its
@@ -88,12 +88,13 @@ pub fn compile_workspaces(
     let worlds = component::worlds(&resolve);
     let (_, id) = component::select_world(&worlds, world)
         .ok_or_else(|| CompileError::new(format!("world '{world}' not found")))?;
-    compile_workspaces_in(&World::new(&resolve, id)?, workspaces)
+    compile_workspaces_in(&World::new(&resolve, id)?, workspaces, &BTreeMap::new())
 }
 
 fn compile_workspaces_in(
     world: &World,
     workspaces: &[blockly::Workspace],
+    states: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, CompileError> {
     for d in &world.exports {
         if let Err(reason) = &d.sig {
@@ -104,9 +105,12 @@ fn compile_workspaces_in(
         }
     }
 
+    let resources = world.module_resources(states)?;
     let funcs = workspaces
         .iter()
-        .map(|ws| typeck::check_workspace(ws, &world.exports, &world.imports, &world.types))
+        .map(|ws| {
+            typeck::check_workspace(ws, &world.exports, &world.imports, &world.types, &resources)
+        })
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut seen = HashSet::new();
@@ -129,5 +133,5 @@ fn compile_workspaces_in(
         )));
     }
 
-    world.encode(codegen::module(&funcs, &world.imports))
+    world.encode(codegen::module(&funcs, &world.imports, &resources))
 }

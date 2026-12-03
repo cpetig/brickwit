@@ -4,7 +4,7 @@ mod notebook;
 mod project;
 
 use brickwit_core::{Analysis, Cell, FuncInfo, Notebook, Project, Source, SourceKind};
-use compile::Bindings;
+use compile::{Bindings, ResourceState};
 use leptos::{mount::mount_to_body, prelude::*, task::spawn_local};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -36,6 +36,8 @@ struct Ctx {
     analysis_json: RwSignal<Value>,
     /// Import interface id -> bound wasm source name.
     bindings: RwSignal<Bindings>,
+    /// Exported resource key -> state type key (`Project.resource_state`).
+    resource_state: RwSignal<ResourceState>,
     analysis_error: RwSignal<Option<String>>,
     tab: RwSignal<Option<String>>,
     editing: RwSignal<Option<Editing>>,
@@ -75,6 +77,7 @@ impl Ctx {
             analysis: RwSignal::new(None),
             analysis_json: RwSignal::new(Value::Null),
             bindings: RwSignal::new(Bindings::new()),
+            resource_state: RwSignal::new(ResourceState::new()),
             analysis_error: RwSignal::new(None),
             tab: RwSignal::new(None),
             editing: RwSignal::new(None),
@@ -109,12 +112,14 @@ impl Ctx {
             notebook: Notebook {
                 cells: self.nb.get_untracked(),
             },
+            resource_state: self.resource_state.get_untracked(),
         }
     }
 
     /// Replace the whole project (open / initial), then re-analyze.
     fn load_project(&self, p: Project, bindings: Bindings) {
         self.bindings.set(bindings);
+        self.resource_state.set(p.resource_state);
         self.shown.set_value(None); // the JS workspace must not overwrite the new store
         self.sources.set(p.sources);
         self.world.set(p.world);
@@ -555,6 +560,14 @@ fn App() -> impl IntoView {
                 .into_iter()
                 .enumerate()
                 .map(|(i, p)| {
+                    if js::has_resource(&p.ty) {
+                        return view! {
+                            <div class="param resource-param">
+                                <label>{p.name.clone()} <span class="ty">{format!(": {}", p.ty)}</span></label>
+                                <span class="res-note">"resource handle: cannot be entered here"</span>
+                            </div>
+                        }.into_any();
+                    }
                     let kind = arg_kind(&p.ty);
                     let value = move || ctx.run_args.with(|v| v.get(i).cloned().unwrap_or_default());
                     let set = move |s: String| ctx.run_args.update(|v| if i < v.len() { v[i] = s });
@@ -581,10 +594,75 @@ fn App() -> impl IntoView {
                             <label>{p.name.clone()} <span class="ty">{format!(": {}", p.ty)}</span></label>
                             {input}
                         </div>
-                    }
+                    }.into_any()
                 })
                 .collect_view()
         })
+    };
+
+    // Exports with a resource-typed parameter cannot be run from this panel (handles only exist at run time).
+    let needs_notebook = move || {
+        ctx.export_info(&ctx.run_key.get())
+            .is_some_and(|e| e.params.iter().any(|p| js::has_resource(&p.ty)))
+    };
+
+    // One state type picker per exported resource (`Project.resource_state`).
+    let resource_view = move || {
+        let aj = ctx.analysis_json.get();
+        let chosen = ctx.resource_state.get();
+        let types = aj["types"].as_object().cloned().unwrap_or_default();
+        let is_value_type = |t: &str| {
+            !t.starts_with("borrow<")
+                && types
+                    .get(t)
+                    .is_none_or(|d| d["kind"].as_str() != Some("resource"))
+        };
+        let candidates: Vec<String> = aj["variable_types"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|t| is_value_type(t))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        types
+            .iter()
+            .filter(|(_, d)| d["kind"].as_str() == Some("resource") && d["exported"].as_bool() == Some(true))
+            .map(|(key, d)| {
+                let name = d["name"].as_str().unwrap_or(key).to_string();
+                let cur = chosen
+                    .get(key)
+                    .cloned()
+                    .or_else(|| d["state"].as_str().map(str::to_string));
+                let mut options = candidates.clone();
+                if let Some(c) = &cur
+                    && !options.contains(c)
+                {
+                    options.push(c.clone());
+                }
+                let key2 = key.clone();
+                view! {
+                    <div class="binding resource-state">
+                        <label title=key.clone()>{format!("{name} state")}</label>
+                        <select class="res-state" data-resource=key.clone() on:change=move |ev| {
+                            let v = event_target_value(&ev);
+                            ctx.resource_state.update(|m| {
+                                if v.is_empty() { m.remove(&key2); } else { m.insert(key2.clone(), v); }
+                            });
+                            ctx.refresh();
+                        }>
+                            <option value="" selected=cur.is_none()>"(choose a type)"</option>
+                            {options.into_iter().map(|o| {
+                                let sel = cur.as_deref() == Some(o.as_str());
+                                view! { <option value=o.clone() selected=sel>{o.clone()}</option> }
+                            }).collect_view()}
+                        </select>
+                    </div>
+                }
+            })
+            .collect_view()
     };
 
     let bindings_view = move || {
@@ -684,12 +762,20 @@ fn App() -> impl IntoView {
                 <aside class="right">
                     <h2>"Import bindings"</h2>
                     <div id="bindings">{bindings_view}</div>
+                    <div id="resource-states" class:hidden=move || ctx.analysis_json.get()["types"].as_object()
+                        .is_none_or(|t| !t.values().any(|d| d["kind"] == "resource" && d["exported"] == true))>
+                        <h2>"Resource state types"</h2>
+                        {resource_view}
+                    </div>
                     <h2>"Run"</h2>
                     <select id="run-export" on:change=move |ev| ctx.set_run_key(event_target_value(&ev))>{export_options}</select>
                     <div id="run-params">{run_inputs}</div>
                     <div>
-                        <button id="run" on:click=move |_| ctx.run() disabled=move || ctx.busy.get()>"Build & Run"</button>
+                        <button id="run" on:click=move |_| ctx.run() disabled=move || ctx.busy.get() || needs_notebook()>"Build & Run"</button>
                         <button id="download" on:click=download_wasm disabled=move || ctx.wasm.get().is_none()>"Download .wasm"</button>
+                    </div>
+                    <div id="run-note" class="note" class:hidden=move || !needs_notebook()>
+                        "This export takes a resource handle, which cannot be typed in. Run it from the Test notebook: create the resource there and pass it on."
                     </div>
                     <div id="result" class="result">{move || ctx.result.get()}</div>
                     <div id="error" class="error">{move || ctx.error.get()}</div>

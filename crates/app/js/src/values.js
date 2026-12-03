@@ -3,7 +3,8 @@
 //   record -> object with camelCase keys, variant -> {tag, val?}, enum -> case name string,
 //   flags -> {camelFlag: bool}, option<T> -> T | undefined (option<option<T>> -> {tag, val}),
 //   result<T,E> nested in a value -> {tag:'ok'|'err', val}, tuple/list -> array (numeric lists
-//   are typed arrays), 64-bit ints -> BigInt, char -> 1-char string.
+//   are typed arrays), 64-bit ints -> BigInt, char -> 1-char string, resource (own or borrow) -> an instance of the
+//   resource's class (jco: UpperCamel class, `[Symbol.dispose]` drops; see the resource helpers below).
 
 /** kebab-case WIT name -> camelCase JS name, as jco does. */
 export function camel(name) {
@@ -23,7 +24,8 @@ const TYPED = {
 
 /**
  * Parse a type key into an AST:
- * {k:'prim',n} | {k:'list',t} | {k:'option',t} | {k:'result',ok,err} | {k:'tuple',ts} | {k:'named',key}
+ * {k:'prim',n} | {k:'list',t} | {k:'option',t} | {k:'borrow',t} | {k:'result',ok,err} | {k:'tuple',ts} | {k:'named',key}
+ * (`borrow<K>` wraps the named resource key K).
  */
 export function parseType(src) {
   let i = 0;
@@ -42,7 +44,7 @@ export function parseType(src) {
     ws();
     const id = ident();
     if (!id) throw new Error(`bad type key '${src}'`);
-    if (id === 'list' || id === 'option') {
+    if (id === 'list' || id === 'option' || id === 'borrow') {
       expect('<'); const t = one(); expect('>');
       return { k: id, t };
     }
@@ -73,6 +75,57 @@ export function parseType(src) {
   return t;
 }
 
+/** Parse a resource function name: `[constructor]foo` / `[method]foo.bar` / `[static]foo.baz`. */
+export function parseResourceFunc(func) {
+  let m = /^\[constructor\](.+)$/.exec(func);
+  if (m) return { kind: 'constructor', resource: m[1], name: null };
+  m = /^\[(method|static)\]([^.]+)\.(.+)$/.exec(func);
+  return m ? { kind: m[1], resource: m[2], name: m[3] } : null;
+}
+
+// ---- resources ---------------------------------------------------------------------------------------
+// jco conventions (verified in test/resources.test.mjs): a WIT resource `my-box` is a JS class `MyBox` (UpperCamel);
+// the constructor is `new MyBox(..)`, methods are camelCase instance methods, statics are static methods, and the
+// handle is dropped by `[Symbol.dispose]()`. Instances carry an own symbol property whose description is 'handle'.
+// We number resource objects per resource name (`counter #1`) for display, in call logs and in stored outputs.
+const STUB = Symbol('stub');
+const ids = new WeakMap(); // object -> { name, id }
+const counters = new Map(); // name -> last id
+const byId = new Map(); // `${name}#${id}` -> object (the session's live resource objects)
+
+/** WIT resource name -> JS class name (jco: UpperCamel). */
+export const upperCamel = (name) => {
+  const c = camel(name);
+  return c.charAt(0).toUpperCase() + c.slice(1);
+};
+const kebab = (cls) => cls.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+
+/** True for resource objects: jco handles (own 'handle' symbol) and our stubs. */
+export function isResource(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v) || ArrayBuffer.isView(v)) return false;
+  return STUB in v || Object.getOwnPropertySymbols(v).some((s) => s.description === 'handle');
+}
+
+/** Number a resource object (once); `name` = WIT resource name (default: derived from the class name). */
+export function resourceInfo(v, name) {
+  let r = ids.get(v);
+  if (!r) {
+    const n = name ?? v[STUB] ?? kebab(v.constructor?.name || 'resource');
+    r = { name: n, id: (counters.get(n) ?? 0) + 1 };
+    counters.set(n, r.id);
+    ids.set(v, r);
+    byId.set(`${r.name}#${r.id}`, v);
+  }
+  return r;
+}
+export const markStub = (v, name) => { Object.defineProperty(v, STUB, { value: name }); return resourceInfo(v, name); };
+/** `counter #3`, the display text of a resource object (wrapped in <> by callers). */
+export const resourceText = (v) => { const r = resourceInfo(v); return `${r.name} #${r.id}`; };
+/** Forget all numbering and live objects (a new instance of the designed component starts a new session). */
+export function resetResources() { counters.clear(); byId.clear(); }
+/** The live object for a stored `{ $resource, id }`, or undefined. */
+export const lookupResource = (name, id) => byId.get(`${name}#${id}`);
+
 /** Type definition (from Analysis.types) of a named AST node, else null. */
 function def(ast, types) {
   if (ast.k !== 'named') return null;
@@ -82,10 +135,10 @@ function def(ast, types) {
 }
 
 /** Default value of a type key in jco conventions. `top`: a `result` becomes its ok value (stub return). */
-export function defaultValue(key, types, top = false) {
-  return dv(typeof key === 'string' ? parseType(key) : key, types, top);
+export function defaultValue(key, types, top = false, make = null) {
+  return dv(typeof key === 'string' ? parseType(key) : key, types, top, make);
 }
-function dv(a, types, top) {
+function dv(a, types, top, make) {
   switch (a.k) {
     case 'prim':
       switch (a.n) {
@@ -98,23 +151,25 @@ function dv(a, types, top) {
     case 'list': return a.t.k === 'prim' && TYPED[a.t.n] ? new TYPED[a.t.n](0) : [];
     case 'option': return a.t.k === 'option' ? { tag: 'none' } : undefined;
     case 'result': {
-      const v = a.ok ? dv(a.ok, types, false) : undefined;
+      const v = a.ok ? dv(a.ok, types, false, make) : undefined;
       return top ? v : { tag: 'ok', val: v };
     }
-    case 'tuple': return a.ts.map((t) => dv(t, types, false));
+    case 'tuple': return a.ts.map((t) => dv(t, types, false, make));
     case 'named': {
       const d = def(a, types);
       switch (d.kind) {
-        case 'record': return Object.fromEntries(d.fields.map((f) => [camel(f.name), dv(parseType(f.type), types, false)]));
+        case 'record': return Object.fromEntries(d.fields.map((f) => [camel(f.name), dv(parseType(f.type), types, false, make)]));
         case 'variant': {
           const c = d.cases[0];
-          return c.type ? { tag: c.name, val: dv(parseType(c.type), types, false) } : { tag: c.name };
+          return c.type ? { tag: c.name, val: dv(parseType(c.type), types, false, make) } : { tag: c.name };
         }
         case 'enum': return d.cases[0];
         case 'flags': return Object.fromEntries(d.flags.map((f) => [camel(f), false]));
+        case 'resource': return make ? make(a.key) : null;
         default: throw new Error(`unsupported type kind '${d.kind}'`);
       }
     }
+    case 'borrow': return dv(a.t, types, top, make);
   }
   throw new Error('bad type');
 }
@@ -124,11 +179,12 @@ export function pretty(v, indent = 2) {
   const s = JSON.stringify(v, (_, x) => {
     if (typeof x === 'bigint') return '\u0000' + x;
     if (x === undefined) return null;
+    if (isResource(x)) return '\u0000<' + resourceText(x) + '>';
     if (ArrayBuffer.isView(x)) return Array.from(x);
     if (typeof x === 'number' && !Number.isFinite(x)) return '\u0000' + String(x);
     return x;
   }, indent);
-  return s.replace(/"\\u0000(-?\w+)"/g, '$1');
+  return s.replace(/"\\u0000([^"]*)"/g, '$1');
 }
 
 /** Default value of a type as pretty JSON text (placeholder for the run panel). */
@@ -190,8 +246,15 @@ function co(a, j, types, path) {
       const t = j.tag === 'ok' ? a.ok : a.err;
       return t ? { tag: j.tag, val: co(t, j.val, types, path + '.val') } : { tag: j.tag };
     }
+    case 'borrow': return co(a.t, j, types, path);
     case 'named': {
       const d = def(a, types);
+      if (d.kind === 'resource') {
+        // Resources only exist as live objects of this session; stored outputs refer to them as { $resource, id }.
+        const o = j && typeof j === 'object' ? lookupResource(j.$resource, j.id) ?? (isResource(j) ? j : undefined) : undefined;
+        if (!o) fail(path, `resource: run again (the ${d.name} object is gone, e.g. after a reload or rebuild)`);
+        return o;
+      }
       if (d.kind === 'enum') {
         if (!d.cases.includes(j)) fail(path, `expected one of ${d.cases.map((c) => JSON.stringify(c)).join(', ')}`);
         return j;
@@ -221,11 +284,37 @@ function co(a, j, types, path) {
   return fail(path, 'bad type');
 }
 
+/** True if values of this type contain a resource handle (own or borrow), directly or nested. */
+export function containsResource(key, types, seen = new Set()) {
+  let a;
+  try { a = typeof key === 'string' ? parseType(key) : key; } catch { return false; }
+  switch (a.k) {
+    case 'borrow': return true;
+    case 'list': case 'option': return containsResource(a.t, types, seen);
+    case 'tuple': return a.ts.some((t) => containsResource(t, types, seen));
+    case 'result': return !!((a.ok && containsResource(a.ok, types, seen)) || (a.err && containsResource(a.err, types, seen)));
+    case 'named': {
+      const d = types?.[a.key];
+      if (!d) return false;
+      if (d.kind === 'resource') return true;
+      if (seen.has(a.key)) return false;
+      seen.add(a.key);
+      if (d.kind === 'record') return d.fields.some((f) => containsResource(f.type, types, seen));
+      if (d.kind === 'variant') return d.cases.some((c) => c.type && containsResource(c.type, types, seen));
+      return false;
+    }
+    default: return false;
+  }
+}
+
 /**
  * Parse text entered in the run panel. Plain primitives are entered as plain text (strings raw);
  * anything else is JSON (empty text = the type's default value).
  */
 export function parseArg(key, text, types) {
+  if (containsResource(key, types)) {
+    throw new Error(`a parameter of type ${key} holds a resource handle and cannot be entered here: run this export from the notebook`);
+  }
   const s = String(text ?? '');
   const t = s.trim();
   switch (key) {
@@ -247,6 +336,7 @@ export function fmt(v) {
   if (typeof v === 'bigint') return v.toString();
   if (typeof v === 'string') return JSON.stringify(v);
   if (v === undefined) return '()';
+  if (isResource(v)) return '<' + resourceText(v) + '>';
   if (ArrayBuffer.isView(v)) return '[' + Array.from(v, fmt).join(', ') + ']';
   if (Array.isArray(v)) return '[' + v.map(fmt).join(', ') + ']';
   if (v && typeof v === 'object') return '{' + Object.entries(v).map(([k, x]) => `${k}: ${fmt(x)}`).join(', ') + '}';

@@ -1,0 +1,11 @@
+(module
+  (import "test:res/types@1.0.0" "[constructor]counter" (func $ctor (param i32) (result i32)))
+  (import "test:res/types@1.0.0" "[method]counter.add" (func $add (param i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 0))
+  (func (export "run") (result i32)
+    (local $h i32)
+    (local.set $h (call $ctor (i32.const 5)))
+    (drop (call $add (local.get $h) (i32.const 2)))
+    (local.get $h))
+)

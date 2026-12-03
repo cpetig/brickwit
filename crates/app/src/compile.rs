@@ -22,6 +22,9 @@ pub fn analyze(project: &Project) -> Result<Analysis, Failure> {
     Ok(brickwit_core::analyze(project)?)
 }
 
+/// Exported resource key -> key of the type that holds its state (`Project.resource_state`).
+pub type ResourceState = BTreeMap<String, String>;
+
 /// Import interface id -> name of the wasm source bound to it (project JSON `bindings`).
 pub type Bindings = BTreeMap<String, String>;
 

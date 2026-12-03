@@ -37,7 +37,7 @@ use crate::blocks;
 use crate::codegen;
 use crate::component::{self, World};
 use crate::error::{CompileError, Result};
-use crate::ir::{FuncDecl, Function, Signature};
+use crate::ir::{FuncDecl, FuncKind, Function, Resources, Signature};
 use crate::project::Project;
 use crate::typeck::{self, CellEnv};
 use crate::types::{Ty, TypeTable};
@@ -46,7 +46,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use wit_component::WitPrinter;
 use wit_parser::{
-    Docs, Function as WitFunction, FunctionKind, IndexMap, InterfaceId, Package, PackageId,
+    Docs, Function as WitFunction, FunctionKind, Handle, IndexMap, InterfaceId, Package, PackageId,
     PackageName, Param, Resolve, Span, Stability, Tuple, Type, TypeDef, TypeDefKind, TypeOwner,
     World as WitWorld, WorldId, WorldItem, WorldKey,
 };
@@ -128,6 +128,8 @@ struct Designed {
     types: TypeTable,
     /// Interfaces the designed world exports: (name used in type keys, id).
     ifaces: Vec<(String, InterfaceId)>,
+    /// What a cell sees of resources: those of the exported interfaces, all imported.
+    resources: Resources,
 }
 
 impl Designed {
@@ -162,6 +164,15 @@ impl Designed {
             })
             .collect();
         let types = world.types.clone();
+        let resources = Resources {
+            exported: Vec::new(),
+            imported: world
+                .resources
+                .iter()
+                .filter(|d| d.exported)
+                .map(|d| d.ty.clone())
+                .collect(),
+        };
         drop(world);
         Ok(Designed {
             resolve,
@@ -169,6 +180,7 @@ impl Designed {
             imports,
             types,
             ifaces,
+            resources,
         })
     }
 }
@@ -181,19 +193,21 @@ fn allowed<'a>(
     let mut bad = None;
     for t in tys {
         t.walk(&mut |t| {
-            let Ty::Named(n) = t else { return };
-            let ok = n
-                .key
+            let key = match t {
+                Ty::Named(n) => &n.key,
+                Ty::Resource(r) | Ty::Borrow(r) => &r.key,
+                _ => return,
+            };
+            let ok = key
                 .split_once('#')
                 .is_some_and(|(iface, _)| ifaces.iter().any(|(i, _)| i == iface));
             if !ok && bad.is_none() {
-                bad = Some(match n.key.split_once('#') {
+                bad = Some(match key.split_once('#') {
                     Some((iface, name)) => format!(
                         "type `{name}` belongs to interface `{iface}`, which the designed world does not export (not supported in cells)"
                     ),
                     None => format!(
-                        "type `{}` is defined at world level (not supported in cells)",
-                        n.key
+                        "type `{key}` is defined at world level (not supported in cells)"
                     ),
                 });
             }
@@ -313,6 +327,8 @@ fn prepare(project: &Project, d: &Designed, pos: usize, memo: &mut Memo) -> Resu
         imports.push(FuncDecl {
             iface: None,
             name: format!("{CELL_IMPORT_PREFIX}{rname}"),
+            kind: FuncKind::Freestanding,
+            resource: None,
             sig: Ok(Signature {
                 params: Vec::new(),
                 result: Some(ty.clone()),
@@ -323,6 +339,8 @@ fn prepare(project: &Project, d: &Designed, pos: usize, memo: &mut Memo) -> Resu
     imports.push(FuncDecl {
         iface: None,
         name: ASSERT_IMPORT.to_owned(),
+        kind: FuncKind::Freestanding,
+        resource: None,
         sig: Ok(Signature {
             params: vec![("msg".to_owned(), Ty::String)],
             result: None,
@@ -443,12 +461,30 @@ impl WorldBuilder<'_> {
                 let types = ts.iter().map(|t| self.ty(t)).collect::<Result<Vec<_>>>()?;
                 anon(self, TypeDefKind::Tuple(Tuple { types }))
             }
-            Ty::Named(n) => {
-                if let Some(t) = self.aliases.get(&n.key) {
-                    return Ok(*t);
-                }
-                let real = n
-                    .key
+            Ty::Named(n) => self.alias(&n.key, &n.name)?,
+            Ty::Resource(r) => {
+                let alias = self.alias(&r.key, &r.name)?;
+                let Type::Id(alias) = alias else {
+                    unreachable!()
+                };
+                anon(self, TypeDefKind::Handle(Handle::Own(alias)))
+            }
+            Ty::Borrow(r) => {
+                let alias = self.alias(&r.key, &r.name)?;
+                let Type::Id(alias) = alias else {
+                    unreachable!()
+                };
+                anon(self, TypeDefKind::Handle(Handle::Borrow(alias)))
+            }
+        })
+    }
+
+    /// The world-level alias of the named type `key` of an exported interface.
+    fn alias(&mut self, key: &str, name: &str) -> Result<Type> {
+        if let Some(t) = self.aliases.get(key) {
+            return Ok(*t);
+        }
+        let real = key
                     .split_once('#')
                     .and_then(|(iface, name)| {
                         let (_, i) = self.ifaces.iter().find(|(i, _)| i == iface)?;
@@ -456,31 +492,28 @@ impl WorldBuilder<'_> {
                     })
                     .ok_or_else(|| {
                         CompileError::new(format!(
-                            "type `{}` is not defined in an interface the designed world exports (not supported in cells)",
-                            n.key
+                            "type `{key}` is not defined in an interface the designed world exports (not supported in cells)"
                         ))
                     })?;
-                let mut name = n.name.clone();
-                while self.items.contains_key(&WorldKey::Name(name.clone())) {
-                    name.push_str("-2");
-                }
-                let alias = self.alloc_type(
-                    Some(name.clone()),
-                    TypeDefKind::Type(Type::Id(real)),
-                    TypeOwner::World(self.world),
-                );
-                let Type::Id(id) = alias else { unreachable!() };
-                self.items.insert(
-                    WorldKey::Name(name),
-                    WorldItem::Type {
-                        id,
-                        span: Span::default(),
-                    },
-                );
-                self.aliases.insert(n.key.clone(), alias);
-                alias
-            }
-        })
+        let mut name = name.to_owned();
+        while self.items.contains_key(&WorldKey::Name(name.clone())) {
+            name.push_str("-2");
+        }
+        let alias = self.alloc_type(
+            Some(name.clone()),
+            TypeDefKind::Type(Type::Id(real)),
+            TypeOwner::World(self.world),
+        );
+        let Type::Id(id) = alias else { unreachable!() };
+        self.items.insert(
+            WorldKey::Name(name),
+            WorldItem::Type {
+                id,
+                span: Span::default(),
+            },
+        );
+        self.aliases.insert(key.to_owned(), alias);
+        Ok(alias)
     }
 
     fn function(&mut self, name: &str, sig: &Signature) -> Result<WitFunction> {
@@ -642,6 +675,6 @@ pub fn compile_cell(project: &Project, cell_id: &str) -> Result<Vec<u8>> {
     let mut d = Designed::load(project)?;
     let p = prepare(project, &d, pos, &mut Memo::new())?;
     let (id, _) = build_world(&mut d, &p)?;
-    let core = codegen::module(std::slice::from_ref(&p.function), &p.imports);
+    let core = codegen::module(std::slice::from_ref(&p.function), &p.imports, &d.resources);
     World::new(&d.resolve, id)?.encode(core)
 }

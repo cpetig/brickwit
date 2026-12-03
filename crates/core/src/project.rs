@@ -23,6 +23,9 @@ pub struct Project {
     /// export implements it (see [`crate::compose_project`]).
     #[serde(default)]
     pub bindings: BTreeMap<String, String>,
+    /// Exported resource key (`ns:pkg/iface#name`) -> type key of its state value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resource_state: BTreeMap<String, String>,
     /// The test notebook (see [`crate::notebook`]). Omitted from the file while empty.
     #[serde(default, skip_serializing_if = "Notebook::is_empty")]
     pub notebook: Notebook,
@@ -40,6 +43,7 @@ impl Default for Project {
             world: String::new(),
             workspaces: BTreeMap::new(),
             bindings: BTreeMap::new(),
+            resource_state: BTreeMap::new(),
             notebook: Notebook::default(),
         }
     }

@@ -25,7 +25,7 @@ export function typeLabel(key) {
 function label(a) {
   switch (a.k) {
     case 'prim': return a.n;
-    case 'list': case 'option': return `${a.k}<${label(a.t)}>`;
+    case 'list': case 'option': case 'borrow': return `${a.k}<${label(a.t)}>`;
     case 'tuple': return `tuple<${a.ts.map(label).join(', ')}>`;
     case 'result': return a.ok || a.err ? `result<${a.ok ? label(a.ok) : '_'}${a.err ? ', ' + label(a.err) : ''}>` : 'result';
     default: return typeInfo.types[a.key]?.name ?? a.key.split('#').pop();
@@ -36,7 +36,7 @@ export function keyOf(a) {
   switch (a.k) {
     case 'prim': return a.n;
     case 'named': return a.key;
-    case 'list': case 'option': return `${a.k}<${keyOf(a.t)}>`;
+    case 'list': case 'option': case 'borrow': return `${a.k}<${keyOf(a.t)}>`;
     case 'tuple': return `tuple<${a.ts.map(keyOf).join(', ')}>`;
     default: return a.ok || a.err ? `result<${a.ok ? keyOf(a.ok) : '_'}${a.err ? ', ' + keyOf(a.err) : ''}>` : 'result';
   }
@@ -503,3 +503,60 @@ Blockly.Blocks['cm_flags_has'] = {
     this.setTooltip(`True if flag ${this.flag_} of ${this.type_} is set (bool).`);
   },
 };
+
+// ---- resources (M5) -----------------------------------------------------------------------------
+// `extraState.type` is the resource's type key (`dep:x/y#foo`, see Analysis.types kind "resource").
+const resourceDef = (key) => {
+  const d = typeInfo.types[key];
+  return d?.kind === 'resource' ? d : null;
+};
+const resourceColour = (key) => hue(String(key).split('#')[0]);
+
+/** Define a block whose single `extraState.type` is a resource key and whose shape is built by `build(block, def)`. */
+function resourceBlock(name, build, { exportedOnly = false } = {}) {
+  Blockly.Blocks[name] = {
+    init() { this.type_ = ''; },
+    saveExtraState() { return { type: this.type_ }; },
+    loadExtraState(s) { this.type_ = s.type ?? ''; this.shape_(); },
+    shape_() {
+      const d = resourceDef(this.type_);
+      this.setColour(resourceColour(this.type_));
+      warn(this, !d ? `unknown resource ${this.type_}`
+        : exportedOnly && !d.exported ? `${d.name} is an imported resource: only resources the component exports have a state` : null);
+      build(this, d?.name ?? typeLabel(this.type_));
+    },
+  };
+}
+resourceBlock('cm_resource_drop', (b, n) => {
+  if (!b.getInput('VALUE')) {
+    b.appendValueInput('VALUE').appendField(`drop ${n}`);
+    b.setPreviousStatement(true, null);
+    b.setNextStatement(true, null);
+  }
+  b.setTooltip(`Drop an own ${n} handle (calls the destructor unless other references remain). Using it afterwards traps.`);
+});
+resourceBlock('cm_resource_new', (b, n) => {
+  if (!b.getInput('STATE')) {
+    const d = resourceDef(b.type_);
+    b.appendValueInput('STATE').appendField(`new ${n} from state`);
+    b.setOutput(true, null);
+    b.setTooltip(`Create a ${n} handle holding the given state${d?.state ? ' (' + typeLabel(d.state) + ')' : ''}.`);
+  }
+}, { exportedOnly: true });
+resourceBlock('cm_resource_state', (b, n) => {
+  if (!b.getInput('HANDLE')) {
+    b.appendValueInput('HANDLE').appendField(`state of ${n}`);
+    b.setOutput(true, null);
+  }
+  b.setTooltip(`The state value currently held by a ${n} handle (own or borrow).`);
+}, { exportedOnly: true });
+resourceBlock('cm_resource_set_state', (b, n) => {
+  if (!b.getInput('HANDLE')) {
+    b.appendValueInput('HANDLE').appendField(`set state of ${n}`);
+    b.appendValueInput('VALUE').setAlign(Blockly.inputs.Align.RIGHT).appendField('to');
+    b.setInputsInline(true);
+    b.setPreviousStatement(true, null);
+    b.setNextStatement(true, null);
+  }
+  b.setTooltip(`Replace the state held by a ${n} handle. All references to the handle see the new state.`);
+}, { exportedOnly: true });

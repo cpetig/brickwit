@@ -56,6 +56,18 @@ pub enum TypeInfo {
         flags: Vec<String>,
         docs: String,
     },
+    /// A resource; the lists hold `FuncInfo` keys.
+    Resource {
+        name: String,
+        docs: String,
+        /// The designed world exports the interface defining it.
+        exported: bool,
+        constructor: Option<String>,
+        methods: Vec<String>,
+        statics: Vec<String>,
+        /// Configured state type key (exported resources only; `None` until chosen).
+        state: Option<String>,
+    },
 }
 
 /// A record field or variant case (`type` is `None` for payload-less cases).
@@ -109,6 +121,10 @@ pub struct FuncInfo {
     pub docs: String,
     pub supported: bool,
     pub unsupported_reason: Option<String>,
+    /// Resource key for constructors, methods and static functions.
+    pub resource: Option<String>,
+    /// `freestanding`, `constructor`, `method` or `static`.
+    pub kind: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -149,7 +165,30 @@ pub fn analyze(project: &Project) -> Result<Analysis> {
                 types.insert(key.clone(), TypeInfo::of(n));
                 variable_types.push(key.clone());
             }
+            for d in &w.resources {
+                types.insert(
+                    d.ty.key.clone(),
+                    TypeInfo::Resource {
+                        name: d.ty.name.clone(),
+                        docs: d.ty.docs.clone(),
+                        exported: d.exported,
+                        constructor: d.constructor.clone(),
+                        methods: d.methods.clone(),
+                        statics: d.statics.clone(),
+                        state: d
+                            .exported
+                            .then(|| project.resource_state.get(&d.ty.key))
+                            .flatten()
+                            .filter(|t| !t.trim().is_empty())
+                            .cloned(),
+                    },
+                );
+                variable_types.push(d.ty.key.clone());
+            }
             for t in w.signature_types() {
+                if matches!(t, Ty::Borrow(_)) {
+                    continue;
+                }
                 let key = t.key();
                 if !variable_types.contains(&key) {
                     variable_types.push(key);

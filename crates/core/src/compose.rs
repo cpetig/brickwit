@@ -4,7 +4,7 @@
 use crate::error::{CompileError, Result};
 use crate::project::{Project, SourceKind, decode_base64};
 use std::collections::{BTreeMap, HashSet};
-use wac_graph::types::Package;
+use wac_graph::types::{ItemKind, Package};
 use wac_graph::{CompositionGraph, EncodeOptions, NodeId, PackageId};
 
 fn err(what: &str, e: impl Into<anyhow::Error>) -> CompileError {
@@ -19,6 +19,9 @@ struct Composer<'a> {
     /// Instantiated wasm sources.
     instances: BTreeMap<String, NodeId>,
     visiting: HashSet<String>,
+    /// Bound interfaces (name, provider export) that the composed component re-exports,
+    /// see [`Composer::bind_type_imports`].
+    reexports: Vec<(String, NodeId)>,
 }
 
 impl Composer<'_> {
@@ -30,10 +33,57 @@ impl Composer<'_> {
             .collect()
     }
 
+    /// Type imports of `pkg` (a world-level `use` of an interface's type, which
+    /// `wit-component` encodes as `(import "name" (type (eq ..)))`) that name a type
+    /// exported by one of the `provided` instances (interface imports that got bound).
+    /// wac does not connect them by itself, which fails validation for resources.
+    ///
+    /// Returns the providers whose type was bound. A component can only export functions
+    /// that mention such a resource type if the resource is named in its exports, so the
+    /// composed component re-exports those interfaces (next to its own exports).
+    fn bind_type_imports(
+        &mut self,
+        instance: NodeId,
+        pkg: PackageId,
+        provided: &[(String, NodeId)],
+    ) -> Vec<(String, NodeId)> {
+        let types = self.graph.types();
+        let imports = &types[self.graph[pkg].ty()].imports;
+        let mut todo = Vec::new();
+        for (name, kind) in imports {
+            if !matches!(kind, ItemKind::Type(_)) {
+                continue;
+            }
+            for (iface, node) in provided {
+                let ItemKind::Instance(i) = self.graph[*node].item_kind() else {
+                    continue;
+                };
+                if matches!(types[i].exports.get(name), Some(ItemKind::Type(_))) {
+                    todo.push((name.clone(), *node, iface.clone()));
+                    break;
+                }
+            }
+        }
+        let mut bound = Vec::new();
+        for (name, provider, iface) in todo {
+            if let Ok(alias) = self.graph.alias_instance_export(provider, &name) {
+                // best effort: types that do not match stay imports
+                let set = self
+                    .graph
+                    .set_instantiation_argument(instance, &name, alias);
+                if set.is_ok() && !bound.iter().any(|(i, _)| *i == iface) {
+                    bound.push((iface, provider));
+                }
+            }
+        }
+        bound
+    }
+
     /// Instantiates `pkg`, plugging in bound sources for its imports. Imports without a
     /// binding are left for wac to import into the composed component.
     fn instantiate(&mut self, name: &str, pkg: PackageId) -> Result<NodeId> {
         let instance = self.graph.instantiate(pkg);
+        let mut provided = Vec::new();
         for import in self.imports(pkg) {
             let Some(source) = self.bindings.get(&import) else {
                 continue;
@@ -65,6 +115,11 @@ impl Composer<'_> {
                         anyhow::Error::from(e)
                     ))
                 })?;
+            provided.push((import, export));
+        }
+        let bound = self.bind_type_imports(instance, pkg, &provided);
+        if name == "main" {
+            self.reexports = bound;
         }
         Ok(instance)
     }
@@ -130,8 +185,14 @@ pub fn compose(main: &[u8], project: &Project) -> Result<Vec<u8>> {
         packages,
         instances: BTreeMap::new(),
         visiting: HashSet::new(),
+        reexports: Vec::new(),
     };
     let main_instance = c.instantiate("main", main_pkg)?;
+
+    for (name, node) in std::mem::take(&mut c.reexports) {
+        // exported first; a name clash with another export just skips the re-export
+        let _ = c.graph.export(node, &name);
+    }
     let exports: Vec<String> = c.graph.types()[c.graph[main_pkg].ty()]
         .exports
         .keys()

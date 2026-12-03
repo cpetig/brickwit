@@ -27,9 +27,79 @@
 //! result) and import calls (lowering args, lifting the result); because the internal
 //! form *is* the memory form, spilled parameters and return pointers need no copying.
 //!
+//! # Resources and handles (M5)
+//!
+//! Handles (`own<R>` = [`Ty::Resource`], `borrow<R>` = [`Ty::Borrow`]) are scalars: one
+//! `i32` that is exactly what the canonical ABI passes across the boundary.
+//!
+//! * **Imported resources** (defined by an interface the component imports, or any
+//!   resource seen from a notebook cell): an `own` handle is an index into the
+//!   component's handle table, handed out by the host (constructors, results) and
+//!   consumed by `[resource-drop]<name>` (module `<iface>`). A `borrow` parameter of an
+//!   import is the same index: *an own handle may be used where a borrow is expected*
+//!   (implicit borrow, [`ExprKind::Borrow`] is a no-op). An export that receives a
+//!   `borrow<R>` parameter of an imported resource gets a fresh table index that the
+//!   canonical ABI requires to be dropped before the export returns; codegen calls
+//!   `[resource-drop]` on every such parameter at each return of the function.
+//! * **Exported resources** (defined by an interface the component exports): the
+//!   *representation* (`rep`) is the address of an 8-byte cell in linear memory that
+//!   holds the address of the current *state value* (the value's canonical memory form;
+//!   scalar states are boxed first). Replacing the state writes a new address into the
+//!   cell, so state values stay immutable. An `own` handle is a table index created by
+//!   `[export]<iface>`/`[resource-new](rep)` ([`ExprKind::ResourceNew`]); a `borrow` of
+//!   an exported resource inside its implementation is the `rep` itself (the canonical
+//!   ABI passes the rep to the implementing component). Turning an own handle into a
+//!   borrow therefore calls `[resource-rep]` ([`ExprKind::Borrow`]), which traps for a
+//!   handle that was moved away or dropped. State access loads the cell
+//!   ([`ExprKind::ResourceState`], [`StmtKind::SetState`]). Dropping an own handle calls
+//!   `[resource-drop]`, which runs the (no-op) `[dtor]` export.
+//!
+//! The IR does not check linearity: a moved or dropped handle that is used again traps in
+//! the host/runtime. Own handles that are never dropped leak.
+//!
 //! Growth path: async adds suspending calls (a flag on [`Call`] / [`FuncDecl`]).
 
-pub use crate::types::Ty;
+use std::rc::Rc;
+
+pub use crate::types::{Resource, Ty};
+
+/// What kind of function a [`FuncDecl`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FuncKind {
+    Freestanding,
+    Constructor,
+    Method,
+    Static,
+}
+
+impl FuncKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FuncKind::Freestanding => "freestanding",
+            FuncKind::Constructor => "constructor",
+            FuncKind::Method => "method",
+            FuncKind::Static => "static",
+        }
+    }
+}
+
+/// The resources a module deals with (see the module docs).
+#[derive(Debug, Clone, Default)]
+pub struct Resources {
+    /// Resources the module implements; each maps to the type of its state value.
+    pub exported: Vec<(Rc<Resource>, Ty)>,
+    /// Resources the module only uses; `[resource-drop]` is imported for each.
+    pub imported: Vec<Rc<Resource>>,
+}
+
+impl Resources {
+    pub fn state(&self, key: &str) -> Option<&Ty> {
+        self.exported
+            .iter()
+            .find(|(r, _)| r.key == key)
+            .map(|(_, t)| t)
+    }
+}
 
 /// A function signature, taken from the WIT world.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,7 +113,11 @@ pub struct Signature {
 pub struct FuncDecl {
     /// Qualified interface name (`ns:pkg/iface@ver`), `None` for world-level functions.
     pub iface: Option<String>,
+    /// The WIT function name (`[method]counter.add` for resource functions).
     pub name: String,
+    pub kind: FuncKind,
+    /// The resource a constructor, method or static function belongs to.
+    pub resource: Option<Rc<Resource>>,
     /// `Err` holds the reason the function uses features we cannot compile yet.
     pub sig: Result<Signature, String>,
 }
@@ -96,6 +170,14 @@ pub enum StmtKind {
     },
     /// A call evaluated for its effects (only result-less calls so far).
     Expr(Call),
+    /// Drops an own handle (`[resource-drop]`).
+    ResourceDrop(Expr),
+    /// Replaces the state of an exported resource: `handle` is a `borrow<R>` expression
+    /// (see [`ExprKind::Borrow`]), `value` has the state type.
+    SetState {
+        handle: Expr,
+        value: Expr,
+    },
     /// Traps (`unreachable`); used after a failed notebook assertion was reported.
     Trap,
     /// Runs the bodies of the listed cases (others do nothing). `value` is an enum,
@@ -173,6 +255,14 @@ pub enum ExprKind {
     },
     /// Whether any flag in the mask is set.
     FlagsHas(Box<Expr>, u32),
+    /// Own handle -> `borrow<R>` (the implicit borrow). A no-op for imported resources,
+    /// `[resource-rep]` for exported ones.
+    Borrow(Box<Expr>),
+    /// A new handle of an exported resource with the given state (a value of the
+    /// resource's state type).
+    ResourceNew(Box<Expr>),
+    /// The state of an exported resource; the operand is a `borrow<R>` expression.
+    ResourceState(Box<Expr>),
 }
 
 /// Literal in its core wasm representation (`bool`, `char`, enums, flags and integers up

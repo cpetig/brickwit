@@ -13,12 +13,14 @@ use std::collections::{HashMap, HashSet};
 
 /// Checks one workspace and lowers its `cm_function` block to IR.
 /// `exports` are the exported functions of the world (the function is matched by export
-/// key), `imports` the functions it imports (`cm_call` blocks refer to them).
+/// key), `imports` the functions it imports (`cm_call` blocks refer to them), `resources`
+/// the resources the module implements (with their state types) or uses.
 pub fn check_workspace(
     ws: &Workspace,
     exports: &[FuncDecl],
     imports: &[FuncDecl],
     types: &TypeTable,
+    resources: &Resources,
 ) -> Result<Function> {
     let mut hats = ws.blocks.blocks.iter().filter(|b| b.ty == "cm_function");
     let hat = hats
@@ -59,6 +61,7 @@ pub fn check_workspace(
         imports,
         vars,
         types,
+        resources,
         cell: None,
     };
     let body = checker.stmts(hat.input("BODY"))?;
@@ -120,11 +123,14 @@ pub fn check_cell(
         params: Vec::new(),
         result: None,
     };
+    // The cell implements no resources: all resources are imported ones to it.
+    let resources = Resources::default();
     let checker = Checker {
         sig: &sig,
         imports,
         vars,
         types,
+        resources: &resources,
         cell: Some(env),
     };
     let mut body = checker.stmts(hat.input("BODY"))?;
@@ -166,6 +172,7 @@ struct Checker<'a> {
     imports: &'a [FuncDecl],
     vars: HashMap<&'a str, (LocalId, Ty)>,
     types: &'a TypeTable,
+    resources: &'a Resources,
     /// Set when checking a notebook cell.
     cell: Option<&'a CellEnv>,
 }
@@ -233,6 +240,18 @@ fn display_key(iface: Option<&str>, func: &str) -> String {
     iface.map_or_else(|| func.to_owned(), |i| format!("{i}#{func}"))
 }
 
+/// The implicit own -> borrow conversion.
+fn borrow(e: Expr) -> Expr {
+    let Ty::Resource(r) = &e.ty else {
+        unreachable!("only own handles are borrowed")
+    };
+    Expr {
+        block_id: e.block_id.clone(),
+        ty: Ty::Borrow(r.clone()),
+        kind: ExprKind::Borrow(Box::new(e)),
+    }
+}
+
 fn not(id: &str, e: Expr) -> Expr {
     Expr {
         block_id: id.to_owned(),
@@ -285,6 +304,17 @@ impl<'a> Checker<'a> {
                 StmtKind::Set(id, self.typed_expr(require(b, "VALUE")?, &ty)?)
             }
             "cm_for_each" => self.for_each(b)?,
+            "cm_resource_drop" => {
+                let r = self.resource_type(b)?;
+                StmtKind::ResourceDrop(self.typed_expr(require(b, "VALUE")?, &Ty::Resource(r))?)
+            }
+            "cm_resource_set_state" => {
+                let r = self.resource_type(b)?;
+                let state = self.state_type(b, &r)?;
+                let handle = self.handle_input(b, "HANDLE", &r)?;
+                let value = self.typed_expr(require(b, "VALUE")?, &state)?;
+                StmtKind::SetState { handle, value }
+            }
             "cm_match" => self.match_stmt(b)?,
             "controls_if" => self.if_chain(b)?,
             "cm_call" => {
@@ -559,11 +589,68 @@ impl<'a> Checker<'a> {
         Ok((Call { import, args }, sig))
     }
 
-    /// Infers `b` and requires it to have type `ty`.
+    /// The resource named by `extraState.type` of a resource block.
+    fn resource_type(&self, b: &Block) -> Result<std::rc::Rc<Resource>> {
+        let key = b
+            .extra_state
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CompileError::at(&b.id, format!("'{}' block has no type", b.ty)))?;
+        self.types
+            .resources
+            .get(key)
+            .cloned()
+            .ok_or_else(|| CompileError::at(&b.id, format!("unknown resource '{key}'")))
+    }
+
+    /// The state type of resource `r`, which this module must implement.
+    fn state_type(&self, b: &Block, r: &Resource) -> Result<Ty> {
+        if self.cell.is_some() {
+            return Err(CompileError::at(
+                &b.id,
+                format!(
+                    "'{}' is not available in cells: a cell does not implement resource '{}'",
+                    b.ty, r.key
+                ),
+            ));
+        }
+        self.resources.state(&r.key).cloned().ok_or_else(|| {
+            CompileError::at(
+                &b.id,
+                format!(
+                    "resource '{}' is imported, not implemented by this world: '{}' only works on exported resources",
+                    r.key, b.ty
+                ),
+            )
+        })
+    }
+
+    /// An input holding an own or borrowed handle of `r`, as a `borrow<r>` expression.
+    fn handle_input(&self, b: &Block, input: &str, r: &std::rc::Rc<Resource>) -> Result<Expr> {
+        let e = self.expr(require(b, input)?, None)?;
+        match &e.ty {
+            Ty::Borrow(x) if x == r => Ok(e),
+            Ty::Resource(x) if x == r => Ok(borrow(e)),
+            other => Err(CompileError::at(
+                &e.block_id,
+                format!(
+                    "type mismatch: expected a handle of {}, found {other}",
+                    r.key
+                ),
+            )),
+        }
+    }
+
+    /// Infers `b` and requires it to have type `ty`. An own handle is accepted where a
+    /// `borrow` of the same resource is expected (implicit borrow).
     fn typed_expr(&self, b: &Block, ty: &Ty) -> Result<Expr> {
         let e = self.expr(b, Some(ty))?;
         if e.ty == *ty {
             Ok(e)
+        } else if let (Ty::Borrow(want), Ty::Resource(have)) = (ty, &e.ty)
+            && want == have
+        {
+            Ok(borrow(e))
         } else {
             Err(CompileError::at(
                 &e.block_id,
@@ -601,6 +688,18 @@ impl<'a> Checker<'a> {
                         args: Vec::new(),
                     }),
                 )
+            }
+            "cm_resource_new" => {
+                let r = self.resource_type(b)?;
+                let state = self.state_type(b, &r)?;
+                let value = self.typed_expr(require(b, "STATE")?, &state)?;
+                (Ty::Resource(r), ExprKind::ResourceNew(Box::new(value)))
+            }
+            "cm_resource_state" => {
+                let r = self.resource_type(b)?;
+                let state = self.state_type(b, &r)?;
+                let handle = self.handle_input(b, "HANDLE", &r)?;
+                (state, ExprKind::ResourceState(Box::new(handle)))
             }
             "cm_param" => {
                 let name = require_field(b, "NAME")?;

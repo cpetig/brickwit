@@ -1,0 +1,46 @@
+package test:res@1.0.0;
+
+interface types {
+  resource counter {
+    constructor(start: s32);
+    add: func(n: s32) -> s32;
+    total: func() -> s32;
+    make: static func(start: s32) -> counter;
+  }
+  // Only here to check the JS class name of a hyphenated resource (MyBox).
+  resource my-box {
+    constructor();
+  }
+}
+
+// Implements the exported resource `counter` (rep = address of an i32 cell holding the total).
+world exporter {
+  export types;
+}
+
+// Uses an imported `counter`: flows handles in and out of exports.
+world user {
+  import types;
+  use types.{counter};
+  export run: func() -> s32;
+  export make: func(n: s32) -> counter;
+  export peek: func(c: borrow<counter>) -> s32;
+  export eat: func(c: counter) -> s32;
+  // like a notebook cell: reads an earlier result via an import, uses it without dropping it
+  import cell-prev: func() -> counter;
+  export reuse: func() -> s32;
+}
+
+// Notebook-style cells over the exported `counter`: one creates a counter, one reads an earlier cell's counter.
+world cellmake {
+  import types;
+  use types.{counter};
+  export run: func() -> counter;
+}
+world cellread {
+  import types;
+  use types.{counter};
+  import cell-prev: func() -> counter;
+  import assert-failed: func(msg: string);
+  export run: func() -> s32;
+}

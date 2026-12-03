@@ -37,6 +37,8 @@ textarea.arg.json { width: 100%; box-sizing: border-box; font-family: monospace;
 
 /* ---- M4: Design | Test view and notebook ---- */
 .hidden { display: none !important; }
+.note { font-size: 12px; color: #6a4c93; margin: 4px 0; }
+.res-note { font-size: 12px; color: #6a4c93; font-style: italic; }
 .viewswitch { background: #5a4d86; color: #fff; border: 1px solid #7a6db0; margin: 0; border-radius: 0; padding: 4px 14px; cursor: pointer; }
 .viewswitch.active { background: #fff; color: #3b2f63; font-weight: bold; }
 #notebook { flex: 1; overflow: auto; padding: 12px 24px; background: #f4f4f7; min-height: 0; }
@@ -77,6 +79,8 @@ textarea.arg.json { width: 100%; box-sizing: border-box; font-family: monospace;
 .badge-ok { background: #2e7d32; }
 .badge-err { background: #c62828; }
 .badge-none { background: #888; }
+.badge-resource { background: #6a4c93; }
+.viz-stale { color: #b26a00; font-style: italic; font-size: 12px; }
 .viz { font-family: monospace; }
 .viz-prim { font-size: 16px; }
 .viz-string { color: #1b5e20; }

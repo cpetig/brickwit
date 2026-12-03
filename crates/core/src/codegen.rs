@@ -17,6 +17,12 @@
 //! imports the world's supported imported functions (module `$root` or the interface
 //! name, field = function name; the names `wit-component` expects), plus `memory` and a
 //! bump-allocator `cabi_realloc`. String literals live in a static data segment.
+//!
+//! Resources (see the handle model in [`crate::ir`]): for every imported resource the
+//! module imports `[resource-drop]<name>` from `<iface>`; for every exported resource it
+//! imports `[resource-new]`, `[resource-rep]` and `[resource-drop]` from
+//! `[export]<iface>` and exports a no-op `<iface>#[dtor]<name>`. Exported borrow
+//! parameters of imported resources are dropped before the function returns.
 
 use crate::ir::*;
 use crate::types::{align_to, canon_sig, record_layout};
@@ -90,7 +96,8 @@ fn param_tys(sig: &Signature) -> Vec<Ty> {
 
 /// Builds the core module for the given functions. `imports` is the world's import list
 /// (as indexed by [`Call::import`]); the ones with an unsupported signature are skipped.
-pub fn module(funcs: &[Function], imports: &[FuncDecl]) -> Vec<u8> {
+/// `resources` are the resources the module implements or uses.
+pub fn module(funcs: &[Function], imports: &[FuncDecl], resources: &Resources) -> Vec<u8> {
     let mut types = TypeSection::new();
     let mut import_section = ImportSection::new();
     let mut functions = FunctionSection::new();
@@ -108,6 +115,58 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl]) -> Vec<u8> {
         import_section.import(module, &d.name, EntityType::Function(ty));
         import_funcs[i] = Some(n_imports);
         n_imports += 1;
+    }
+    // Resource intrinsics.
+    let mut res_fns: HashMap<String, ResFns> = HashMap::new();
+    let mut intrinsic =
+        |module: &str, name: String, params: Vec<ValType>, results: Vec<ValType>| {
+            let ty = add_type(&mut types, params, results);
+            import_section.import(module, &name, EntityType::Function(ty));
+            n_imports += 1;
+            n_imports - 1
+        };
+    for r in &resources.imported {
+        let drop = intrinsic(
+            &r.iface,
+            format!("[resource-drop]{}", r.name),
+            vec![ValType::I32],
+            vec![],
+        );
+        res_fns.insert(
+            r.key.clone(),
+            ResFns {
+                exported: false,
+                drop,
+                new: 0,
+                rep: 0,
+            },
+        );
+    }
+    for (r, _) in &resources.exported {
+        let module = format!("[export]{}", r.iface);
+        let (i32s, i32r) = (vec![ValType::I32], vec![ValType::I32]);
+        let new = intrinsic(
+            &module,
+            format!("[resource-new]{}", r.name),
+            i32s.clone(),
+            i32r.clone(),
+        );
+        let rep = intrinsic(
+            &module,
+            format!("[resource-rep]{}", r.name),
+            i32s.clone(),
+            i32r,
+        );
+        let drop = intrinsic(&module, format!("[resource-drop]{}", r.name), i32s, vec![]);
+        res_fns.insert(
+            r.key.clone(),
+            ResFns {
+                exported: true,
+                drop,
+                new,
+                rep,
+            },
+        );
     }
 
     // Function index space: imports, internal bodies, export wrappers, helpers.
@@ -127,6 +186,7 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl]) -> Vec<u8> {
         imports,
         realloc: realloc_idx,
         str_eq: realloc_idx + 1,
+        res: &res_fns,
     };
     let mut data = Data::default();
 
@@ -169,6 +229,18 @@ pub fn module(funcs: &[Function], imports: &[FuncDecl]) -> Vec<u8> {
         vec![ValType::I32],
     ));
     code.function(&str_eq());
+    // `[dtor]` of every exported resource: nothing to clean up (the memory is a bump heap).
+    for (i, (r, _)) in resources.exported.iter().enumerate() {
+        functions.function(add_type(&mut types, vec![ValType::I32], vec![]));
+        let mut dtor = WasmFunc::new([]);
+        dtor.instruction(&I::End);
+        code.function(&dtor);
+        exports.export(
+            &format!("{}#[dtor]{}", r.iface, r.name),
+            ExportKind::Func,
+            realloc_idx + 2 + i as u32,
+        );
+    }
     exports.export("memory", ExportKind::Memory, 0);
 
     let heap_start = align_to(data.here(), 16);
@@ -220,6 +292,16 @@ struct Ctx<'a> {
     imports: &'a [FuncDecl],
     realloc: u32,
     str_eq: u32,
+    /// The resource intrinsics by resource key.
+    res: &'a HashMap<String, ResFns>,
+}
+
+/// Core function indices of a resource's intrinsics (`new` / `rep` only for exported ones).
+struct ResFns {
+    exported: bool,
+    drop: u32,
+    new: u32,
+    rep: u32,
 }
 
 /// How a scalar is accessed in memory.
@@ -274,6 +356,9 @@ struct FuncGen<'a> {
     func: Option<&'a Function>,
     /// Whether the function returns a value (for the trailing `unreachable`).
     has_result: bool,
+    /// `(parameter, [resource-drop] function)` of the borrowed handles of imported
+    /// resources this function receives; they must be dropped before it returns.
+    borrow_drops: Vec<(u32, u32)>,
 }
 
 impl<'a> FuncGen<'a> {
@@ -286,6 +371,19 @@ impl<'a> FuncGen<'a> {
             n_params: func.sig.params.len() as u32,
             func: Some(func),
             has_result: func.sig.result.is_some(),
+            borrow_drops: func
+                .sig
+                .params
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, t))| match t {
+                    Ty::Borrow(r) => {
+                        let f = &ctx.res[&r.key];
+                        (!f.exported).then_some((i as u32, f.drop))
+                    }
+                    _ => None,
+                })
+                .collect(),
         };
         // Variables of memory types start as a zeroed value.
         for (i, t) in func.locals.iter().enumerate() {
@@ -295,7 +393,17 @@ impl<'a> FuncGen<'a> {
             }
         }
         g.stmts(&func.body);
+        if !g.has_result {
+            g.drop_borrows();
+        }
         g
+    }
+
+    /// Drops the borrowed handles of imported resources (before a return).
+    fn drop_borrows(&mut self) {
+        for (param, drop) in self.borrow_drops.clone() {
+            self.ins.extend([I::LocalGet(param), I::Call(drop)]);
+        }
     }
 
     /// Exported function with the canonical signature `canon`, calling internal
@@ -315,6 +423,7 @@ impl<'a> FuncGen<'a> {
             n_params: canon.params.len() as u32,
             func: None,
             has_result: false,
+            borrow_drops: Vec::new(),
         };
         let tys = param_tys(&func.sig);
         if canon.indirect_params {
@@ -645,7 +754,35 @@ impl<'a> FuncGen<'a> {
                 if let Some(v) = value {
                     self.expr(v);
                 }
+                if !self.borrow_drops.is_empty() {
+                    let saved = value.as_ref().map(|v| self.temp(val_type(&v.ty)));
+                    if let Some(t) = saved {
+                        self.i(I::LocalSet(t));
+                    }
+                    self.drop_borrows();
+                    if let Some(t) = saved {
+                        self.i(I::LocalGet(t));
+                    }
+                }
                 self.i(I::Return);
+            }
+            StmtKind::ResourceDrop(handle) => {
+                self.expr(handle);
+                let Ty::Resource(r) = &handle.ty else {
+                    unreachable!("typeck checked the handle")
+                };
+                let drop = self.ctx.res[&r.key].drop;
+                self.i(I::Call(drop));
+            }
+            StmtKind::SetState { handle, value } => {
+                let (h, a) = (self.temp(ValType::I32), self.temp(ValType::I32));
+                self.expr(handle);
+                self.i(I::LocalSet(h));
+                self.expr(value);
+                self.box_value(&value.ty);
+                self.i(I::LocalSet(a));
+                self.ins
+                    .extend([I::LocalGet(h), I::LocalGet(a), I::I32Store(mem(0, 2))]);
             }
             StmtKind::If {
                 cond,
@@ -937,6 +1074,39 @@ impl<'a> FuncGen<'a> {
                 }
                 self.i(I::LocalGet(p));
             }
+            ExprKind::Borrow(inner) => {
+                self.expr(inner);
+                let Ty::Resource(r) = &inner.ty else {
+                    unreachable!("typeck only borrows own handles")
+                };
+                let f = &self.ctx.res[&r.key];
+                if f.exported {
+                    self.i(I::Call(f.rep));
+                }
+            }
+            ExprKind::ResourceNew(state) => {
+                let Ty::Resource(r) = &e.ty else {
+                    unreachable!()
+                };
+                let new = self.ctx.res[&r.key].new;
+                let (a, cell) = (self.temp(ValType::I32), self.temp(ValType::I32));
+                self.expr(state);
+                self.box_value(&state.ty);
+                self.i(I::LocalSet(a));
+                // the rep: a cell holding the address of the current state
+                self.alloc_bytes(8, 4);
+                self.i(I::LocalSet(cell));
+                self.ins
+                    .extend([I::LocalGet(cell), I::LocalGet(a), I::I32Store(mem(0, 2))]);
+                self.ins.extend([I::LocalGet(cell), I::Call(new)]);
+            }
+            ExprKind::ResourceState(handle) => {
+                self.expr(handle);
+                self.i(I::I32Load(mem(0, 2)));
+                if e.ty.is_scalar() {
+                    self.load_scalar(&e.ty, 0);
+                }
+            }
             ExprKind::FlagsHas(v, mask) => {
                 self.expr(v);
                 self.ins.extend([
@@ -947,6 +1117,21 @@ impl<'a> FuncGen<'a> {
                 ]);
             }
         }
+    }
+
+    /// `[value] -> [address]`: the state-cell form of a value (scalars are boxed into
+    /// fresh memory, memory values already are an address).
+    fn box_value(&mut self, ty: &Ty) {
+        if !ty.is_scalar() {
+            return;
+        }
+        let (v, p) = (self.temp(val_type(ty)), self.temp(ValType::I32));
+        self.i(I::LocalSet(v));
+        self.alloc(ty);
+        self.i(I::LocalSet(p));
+        self.ins.extend([I::LocalGet(p), I::LocalGet(v)]);
+        self.store_scalar(ty, 0);
+        self.i(I::LocalGet(p));
     }
 
     /// Wraps the result of arithmetic on 8/16-bit integers back into range.

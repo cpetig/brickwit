@@ -38,7 +38,31 @@ pub enum Ty {
     Result(Option<Rc<Ty>>, Option<Rc<Ty>>),
     Tuple(Vec<Ty>),
     Named(Rc<Named>),
+    /// An `own<R>` handle to a resource (key `<iface>#<name>`). See `ir` for the handle
+    /// model.
+    Resource(Rc<Resource>),
+    /// A `borrow<R>` handle (key `borrow<<iface>#<name>>`). Only allowed as the type of a
+    /// function parameter.
+    Borrow(Rc<Resource>),
 }
+
+/// A WIT resource type.
+#[derive(Debug, Clone)]
+pub struct Resource {
+    /// `<iface>#<name>` (the interface that defines the resource).
+    pub key: String,
+    pub name: String,
+    pub docs: String,
+    /// Name of the defining interface as the core module names it (`ns:pkg/iface@ver`).
+    pub iface: String,
+}
+
+impl PartialEq for Resource {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+impl Eq for Resource {}
 
 /// A named WIT type (`record`, `variant`, `enum`, `flags`).
 #[derive(Debug, Clone)]
@@ -182,6 +206,11 @@ impl Ty {
         }
     }
 
+    /// An `own` or `borrow` handle.
+    pub fn is_handle(&self) -> bool {
+        matches!(self, Ty::Resource(_) | Ty::Borrow(_))
+    }
+
     pub fn is_enum(&self) -> bool {
         matches!(self, Ty::Named(n) if matches!(n.def, TypeDef::Enum(_)))
     }
@@ -269,7 +298,7 @@ impl Ty {
         match self {
             Ty::Bool | Ty::S8 | Ty::U8 => (1, 1),
             Ty::S16 | Ty::U16 => (2, 2),
-            Ty::S32 | Ty::U32 | Ty::F32 | Ty::Char => (4, 4),
+            Ty::S32 | Ty::U32 | Ty::F32 | Ty::Char | Ty::Resource(_) | Ty::Borrow(_) => (4, 4),
             Ty::S64 | Ty::U64 | Ty::F64 => (8, 8),
             Ty::String | Ty::List(_) => (8, 4),
             Ty::Tuple(_) => {
@@ -348,9 +377,16 @@ impl Ty {
 
     pub fn push_flat(&self, out: &mut Vec<ValType>) {
         match self {
-            Ty::Bool | Ty::S8 | Ty::U8 | Ty::S16 | Ty::U16 | Ty::S32 | Ty::U32 | Ty::Char => {
-                out.push(ValType::I32)
-            }
+            Ty::Bool
+            | Ty::S8
+            | Ty::U8
+            | Ty::S16
+            | Ty::U16
+            | Ty::S32
+            | Ty::U32
+            | Ty::Char
+            | Ty::Resource(_)
+            | Ty::Borrow(_) => out.push(ValType::I32),
             Ty::S64 | Ty::U64 => out.push(ValType::I64),
             Ty::F32 => out.push(ValType::F32),
             Ty::F64 => out.push(ValType::F64),
@@ -439,6 +475,8 @@ impl fmt::Display for Ty {
                 f.write_str(">")
             }
             Ty::Named(n) => f.write_str(&n.key),
+            Ty::Resource(r) => f.write_str(&r.key),
+            Ty::Borrow(r) => write!(f, "borrow<{}>", r.key),
         }
     }
 }
@@ -447,6 +485,7 @@ impl fmt::Display for Ty {
 #[derive(Debug, Clone, Default)]
 pub struct TypeTable {
     pub named: BTreeMap<String, Rc<Named>>,
+    pub resources: BTreeMap<String, Rc<Resource>>,
 }
 
 impl TypeTable {
@@ -461,6 +500,16 @@ impl TypeTable {
         p.ws();
         if p.pos != text.len() {
             return Err(format!("unexpected '{}' in type '{text}'", &text[p.pos..]));
+        }
+        // `borrow<R>` is only allowed as a whole type (a parameter), not nested.
+        let mut nested = false;
+        if !matches!(ty, Ty::Borrow(_)) {
+            ty.walk(&mut |t| nested |= matches!(t, Ty::Borrow(_)));
+        }
+        if nested {
+            return Err(format!(
+                "'{text}': borrow handles cannot be nested in other types"
+            ));
         }
         Ok(ty)
     }
@@ -527,6 +576,16 @@ impl Parser<'_> {
                     Ty::Option(t)
                 })
             }
+            "borrow" => {
+                self.eat('<')?;
+                let key = self.word().to_owned();
+                self.eat('>')?;
+                self.table
+                    .resources
+                    .get(&key)
+                    .map(|r| Ty::Borrow(r.clone()))
+                    .ok_or_else(|| format!("unknown resource '{key}'"))
+            }
             "tuple" => {
                 self.eat('<')?;
                 let mut ts = vec![self.ty()?];
@@ -558,6 +617,12 @@ impl Parser<'_> {
                 .named
                 .get(&w)
                 .map(|n| Ty::Named(n.clone()))
+                .or_else(|| {
+                    self.table
+                        .resources
+                        .get(&w)
+                        .map(|r| Ty::Resource(r.clone()))
+                })
                 .ok_or_else(|| format!("unknown type '{w}'")),
         }
     }
@@ -616,6 +681,7 @@ mod tests {
         });
         TypeTable {
             named: [(point.key.clone(), point)].into(),
+            ..TypeTable::default()
         }
     }
 
@@ -639,6 +705,35 @@ mod tests {
         assert!(t.parse("nope").is_err());
         assert!(t.parse("list<s32").is_err());
         assert!(t.parse("s32 s32").is_err());
+    }
+
+    #[test]
+    fn resource_keys() {
+        let r = Rc::new(Resource {
+            key: "dep:m/o@1.0.0#acc".into(),
+            name: "acc".into(),
+            docs: String::new(),
+            iface: "dep:m/o@1.0.0".into(),
+        });
+        let mut t = table();
+        t.resources.insert(r.key.clone(), r);
+        for k in [
+            "dep:m/o@1.0.0#acc",
+            "borrow<dep:m/o@1.0.0#acc>",
+            "list<dep:m/o@1.0.0#acc>",
+            "option<dep:m/o@1.0.0#acc>",
+        ] {
+            assert_eq!(t.parse(k).unwrap().key(), k);
+        }
+        assert_eq!(
+            t.parse("borrow<dep:m/o@1.0.0#acc>").unwrap().flat(),
+            vec![ValType::I32]
+        );
+        assert_eq!(t.parse("dep:m/o@1.0.0#acc").unwrap().size_align(), (4, 4));
+        // borrows only as a whole type, only of known resources
+        assert!(t.parse("list<borrow<dep:m/o@1.0.0#acc>>").is_err());
+        assert!(t.parse("borrow<s32>").is_err());
+        assert!(t.parse("borrow<nope>").is_err());
     }
 
     #[test]

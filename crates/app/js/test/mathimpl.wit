@@ -3,6 +3,11 @@ package dep:math;
 interface ops {
   square: func(x: s32) -> s32;
   log: func(v: s32);
+  resource accumulator {
+    constructor(start: s32);
+    add: func(n: s32);
+    total: func() -> s32;
+  }
 }
 
 world impl {

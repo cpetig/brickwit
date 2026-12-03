@@ -2,7 +2,7 @@
 import * as Blockly from 'blockly';
 import { runComponent, transpileAndRun } from './run.js';
 import { hue, setTypeInfo, typeInfo } from './blocks.js';
-import { defaultText } from './values.js';
+import { containsResource, defaultText, parseResourceFunc } from './values.js';
 import { NotebookRunner } from './notebook.js';
 import { renderMarkdown as renderMd, renderValue } from './viz.js';
 
@@ -84,7 +84,12 @@ Blockly.Blocks['cm_call'] = {
     const sig = sigFor(this, this.iface_, this.func_);
     this.setColour(hue(this.iface_));
     this.setInputsInline(false);
-    this.appendDummyInput('HEAD').appendField(this.func_);
+    // Resource functions read like the WIT: `new counter`, `counter.add`, `counter.zero (static)`.
+    const rf = parseResourceFunc(this.func_);
+    const head = !rf ? this.func_
+      : rf.kind === 'constructor' ? `new ${rf.resource}`
+        : `${rf.resource}.${rf.name}${rf.kind === 'static' ? ' (static)' : ''}`;
+    this.appendDummyInput('HEAD').appendField(head);
     if (!sig) {
       this.setPreviousStatement(true, null);
       this.setNextStatement(true, null);
@@ -92,7 +97,7 @@ Blockly.Blocks['cm_call'] = {
       return;
     }
     sig.params.forEach((p, i) => {
-      this.appendValueInput('ARG' + i).setAlign(Blockly.inputs.Align.RIGHT).appendField(p.name);
+      this.appendValueInput('ARG' + i).setAlign(Blockly.inputs.Align.RIGHT).appendField(rf?.kind === 'method' && i === 0 ? 'self' : p.name);
     });
     if (sig.result) this.setOutput(true, null);
     else {
@@ -245,7 +250,11 @@ export function setAnalysis(analysisJson) {
   signatures = new Map();
   for (const f of a.imports ?? []) signatures.set(sigKey(f.iface, f.func), f);
   cellSignatures = new Map();
-  for (const f of a.exports ?? []) cellSignatures.set(sigKey(f.iface, f.func), f);
+  for (const f of a.exports ?? []) {
+    cellSignatures.set(sigKey(f.iface, f.func), f);
+    // Resource functions of exported resources may also appear as cm_call blocks in the designed workspaces.
+    if (f.resource && !signatures.has(sigKey(f.iface, f.func))) signatures.set(sigKey(f.iface, f.func), f);
+  }
   setTypeInfo(a.types, a.variable_types);
 }
 
@@ -253,6 +262,9 @@ export function setAnalysis(analysisJson) {
 export function defaultJson(typeKey) {
   try { return defaultText(typeKey, typeInfo.types); } catch { return ''; }
 }
+
+/** True if values of this type hold a resource handle (the run panel cannot enter them). */
+export function hasResource(typeKey) { return containsResource(typeKey, typeInfo.types); }
 
 /** Tell the cm_param dropdown which export is shown: JSON { key, params, result }. */
 export function setCurrentExport(json) {

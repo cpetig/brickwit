@@ -294,14 +294,12 @@ fn analysis() {
     p.sources.push(Source::wit(
         "extra.wit",
         "package cm:extra;
-         interface res { resource blob; }
          world w {
-           use res.{blob};
            /// Greets someone.
-           import greet: func(name: borrow<blob>) -> own<blob>;
+           import greet: func(name: future<u32>) -> future<u32>;
            import add: func(a: u64, b: u64) -> u64;
            export calc: func(a: s32) -> s32;
-           export bad: func(s: borrow<blob>);
+           export bad: func(s: future<u32>);
          }",
     ));
     let a = analyze(&p).unwrap();
@@ -327,7 +325,7 @@ fn analysis() {
     let greet = a.imports.iter().find(|f| f.func == "greet").unwrap();
     assert!(!greet.supported);
     assert_eq!(greet.docs, "Greets someone.");
-    assert_eq!(greet.result.as_deref(), Some("blob"));
+    assert_eq!(greet.result.as_deref(), Some("future<u32>"));
     assert!(
         greet
             .unsupported_reason
@@ -412,7 +410,7 @@ fn unsupported_export_fails_compile() {
     let p = Project {
         sources: vec![Source::wit(
             "w.wit",
-            "package a:b; interface res { resource blob; } world w { use res.{blob}; export f: func(s: borrow<blob>); }",
+            "package a:b; world w { export f: func(s: future<u32>); }",
         )],
         world: "a:b/w".into(),
         ..Project::default()
@@ -490,7 +488,7 @@ fn unsupported_import_call_is_an_error() {
     let p = Project {
         sources: vec![Source::wit(
             "w.wit",
-            "package a:b; interface res { resource blob; } world w { use res.{blob}; import greet: func(n: borrow<blob>); export f: func(); }",
+            "package a:b; world w { import greet: func(n: future<u32>); export f: func(); }",
         )],
         world: "a:b/w".into(),
         workspaces: [(

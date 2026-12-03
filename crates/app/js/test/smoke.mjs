@@ -17,28 +17,30 @@ await p.waitForSelector('.blocklySvg', { timeout: 20000 });
 await p.waitForSelector('#tabs .tab');
 const tabs = (await p.locator('#tabs .tab').allTextContents());
 console.log('tabs:', tabs.join());
-for (const t of ['calc', 'greet', 'total', 'fib3', 'cm:demo/stats#mean', 'cm:demo/shapes#make-rect', 'cm:demo/shapes#area'])
+for (const t of ['calc', 'greet', 'total', 'fib3', 'cm:demo/stats#mean', 'cm:demo/shapes#make-rect', 'cm:demo/shapes#area',
+  'cm:demo/counters#[constructor]counter', 'cm:demo/counters#[method]counter.add', 'cm:demo/counters#[static]counter.zero'])
   check(tabs.includes(t), 'tab ' + t);
 check((await p.locator('#tabs .tab[disabled]').count()) === 0, 'no unsupported tabs');
 check((await p.inputValue('#world')) === 'cm:demo/demo', 'world selected');
 check((await p.textContent('#wit-view')).includes('world demo') || true, 'WIT view');
 
-const pick = async (key) => { await p.locator('#tabs .tab', { hasText: new RegExp('^' + key.replace(/[#:/]/g, (c) => '\\' + c) + '$') }).click(); await p.selectOption('#run-export', key); };
+const pick = async (key) => { await p.locator('#tabs .tab', { hasText: new RegExp('^' + key.replace(/[.*+?^${}()|[\]\\#:/]/g, (c) => '\\' + c) + '$') }).click(); await p.selectOption('#run-export', key); };
 const run = async () => {
   await p.click('#run');
   await settled();
 };
 const resultText = async () => (await p.textContent('#result')).trim();
 
-// Run calc(a=4, b=5): square stub returns 0 -> 0 + 5.
+// Run calc(a=4, b=5) with stubs: acc = new accumulator(5); acc.add(square(4) = 0); t = acc.total() = 0; log(t); drop acc.
 await pick('calc');
 await p.locator('#run-params input.arg').nth(0).fill('4');
 await p.locator('#run-params input.arg').nth(1).fill('5');
 await run();
 check(!(await p.textContent('#error')), 'no error: ' + (await p.textContent('#error')));
-check((await resultText()) === 'calc = 5', 'calc result: ' + (await resultText()));
+check((await resultText()) === 'calc = 0', 'calc result (stub total is 0): ' + (await resultText()));
 let log = await p.locator('#calllog li').allTextContents();
-check(log.length === 3 && log[0].endsWith('ops.square(4) -> 0') && log[1].endsWith('ops.log(0)'), 'call log has square/log calls');
+check(log.length === 6 && log[0] === 'new accumulator#1(5)' && log[1].endsWith('ops.square(4) -> 0') && log[2] === 'accumulator#1.add(0)'
+  && log[3] === 'accumulator#1.total() -> 0' && log[4].endsWith('ops.log(0)') && log[5] === 'drop accumulator#1', 'call log of stub resource: ' + log.join(' | '));
 
 // M3: string
 await pick('greet');
@@ -89,6 +91,49 @@ await p.locator('#run-params input.arg').nth(1).fill('4');
 await run();
 check((await resultText()).includes('= 2.5'), 'mean: ' + (await resultText()));
 
+// ---- M5: resources ---------------------------------------------------------------------------
+// Exported resource `counter`: state type picker in the Design view, set by the demo.
+const stateSel = p.locator('#resource-states select.res-state');
+check((await stateSel.count()) === 1 && (await stateSel.inputValue()) === 'cm:demo/counters#counter-state', 'state type picker shows the configured state type');
+const stateOpts = await stateSel.locator('option').allTextContents();
+check(stateOpts.includes('cm:demo/counters#counter-state') && stateOpts.includes('s32') && !stateOpts.some((o) => o.includes('#counter')  && !o.endsWith('counter-state')), 'state picker offers value types only: ' + stateOpts.join());
+// A constructor returns a resource: shown as <counter #n>.
+await pick('cm:demo/counters#[constructor]counter');
+await p.locator('#run-params input.arg').nth(0).fill('3');
+await run();
+check((await resultText()) === 'cm:demo/counters#[constructor]counter = <counter #1>', 'constructor result: ' + (await resultText()) + (await p.textContent('#error')));
+// A static returning an own handle too.
+await pick('cm:demo/counters#[static]counter.zero');
+await run();
+check((await resultText()).endsWith('= <counter #1>'), 'static result: ' + (await resultText()));
+// A method takes `self: borrow<counter>`: cannot be entered; the panel says so and Run is disabled.
+await pick('cm:demo/counters#[method]counter.add');
+check((await p.locator('#run-params .resource-param').count()) === 1, 'resource param is not enterable');
+check(await p.locator('#run').isDisabled(), 'Run disabled for resource parameters');
+check((await p.textContent('#run-note')).includes('Test notebook') && !(await p.locator('#run-note').evaluate((e) => e.classList.contains('hidden'))), 'run panel explains');
+// The resource blocks load cleanly (no warnings) and are in the toolbox category of the interface.
+const rb = await p.evaluate(() => {
+  const w = window.__cmb.workspace();
+  const blocks = w.getAllBlocks();
+  const cats = w.getToolbox().getToolboxItems().find((i) => i.getName?.() === 'cm:demo/counters');
+  const inFlyout = cats ? (cats.getContents?.() ?? []).map((c) => c.type + ':' + JSON.stringify(c.extraState ?? {})) : [];
+  return { types: blocks.map((b) => b.type).filter((t) => t.startsWith('cm_resource')), warned: blocks.filter((b) => b.getWarningText()).length, inFlyout };
+});
+check(rb.types.includes('cm_resource_set_state') && rb.warned === 0, 'resource blocks load without warnings: ' + JSON.stringify(rb));
+// Clearing the state type: the build fails with a clear message.
+await pick('cm:demo/counters#[constructor]counter');
+await stateSel.selectOption('');
+await p.waitForTimeout(300);
+await p.click('#run');
+await p.waitForFunction(() => document.querySelector('#error').textContent);
+check(/state type/.test(await p.textContent('#error')), 'missing state type reported: ' + (await p.textContent('#error')));
+await stateSel.selectOption('cm:demo/counters#counter-state');
+await p.waitForTimeout(300);
+await run();
+check((await resultText()).endsWith('= <counter #1>') && !(await p.textContent('#error')), 'works again after choosing the state type: ' + (await resultText()) + (await p.textContent('#error')));
+// calc tab again for the following steps
+await pick('calc');
+
 // Bindings: stub by default; upload an implementation of dep:math/ops and bind it.
 const bind = p.locator('#bindings select.bind');
 check((await bind.count()) === 1 && (await bind.inputValue()) === '', 'one binding row, stub by default');
@@ -116,7 +161,7 @@ await pick('calc');
 await p.locator('#run-params input.arg').nth(0).fill('4');
 await p.locator('#run-params input.arg').nth(1).fill('5');
 await run();
-check((await resultText()) === 'calc = 5', 'back to stub: ' + (await resultText()));
+check((await resultText()) === 'calc = 0', 'back to stub: ' + (await resultText()));
 
 // ---- M3 block UI -------------------------------------------------------------------------
 // Toolbox categories shaped from the WIT types.

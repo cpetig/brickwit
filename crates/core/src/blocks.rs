@@ -253,6 +253,21 @@ fn build(world: &World, calls: &[FuncInfo], group_calls: bool) -> Vec<Value> {
         let g = group(name);
         entries.extend(blocks.into_iter().map(|b| (g, b)));
     }
+    // Resources: drop, and for ones the world implements the state blocks.
+    for d in world.resources.iter().filter(|d| d.exported || group_calls) {
+        let g = group(&d.ty.iface);
+        let key = &d.ty.key;
+        entries.push((g, generic("cm_resource_drop", json!({ "type": key }))));
+        if d.exported && group_calls {
+            for ty in [
+                "cm_resource_new",
+                "cm_resource_state",
+                "cm_resource_set_state",
+            ] {
+                entries.push((g, generic(ty, json!({ "type": key }))));
+            }
+        }
+    }
     for (g, b) in entries {
         groups[g].1.push(b);
     }

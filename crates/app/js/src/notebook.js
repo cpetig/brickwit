@@ -2,10 +2,15 @@
 // cell component is instantiated with imports passed through from the designed instance's jco exports
 // (same jco value conventions on both sides) and `cell-*` imports returning the stored values of earlier cells.
 import { buildImports, instantiateComponent, stripVersion } from './run.js';
-import { camel, coerce } from './values.js';
+import { camel, coerce, isResource, resetResources, resourceInfo } from './values.js';
 
-/** jco value -> JSON-safe value (BigInt beyond 2^53 -> decimal string, typed arrays -> arrays, undefined -> null). */
+/**
+ * jco value -> JSON-safe value (BigInt beyond 2^53 -> decimal string, typed arrays -> arrays, undefined -> null,
+ * resource object -> `{ $resource: 'counter', id: 3 }`; the object stays reachable for later cells of this session
+ * (see values.js lookupResource) but a stored output cannot be restored after a reload: "resource: run again").
+ */
 export function toJson(v) {
+  if (isResource(v)) { const r = resourceInfo(v); return { $resource: r.name, id: r.id }; }
   if (typeof v === 'bigint') return v >= -9007199254740991n && v <= 9007199254740991n ? Number(v) : v.toString();
   if (v === undefined) return null;
   if (typeof v === 'number') return Number.isFinite(v) ? v : String(v);
@@ -39,6 +44,7 @@ export class NotebookRunner {
   async prepare(bytes, imports, types, fp) {
     if (this.designed && this.designed.fp === fp) return;
     this.designed = null;
+    resetResources();
     const log = [];
     const inst = await instantiateComponent(new Uint8Array(bytes), buildImports(imports || [], log, types), log);
     this.designed = { fp, inst, log };

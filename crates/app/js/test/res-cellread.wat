@@ -1,0 +1,16 @@
+(module
+  (import "test:res/types@1.0.0" "[method]counter.add" (func $add (param i32 i32) (result i32)))
+  (import "test:res/types@1.0.0" "[method]counter.total" (func $total (param i32) (result i32)))
+  (import "$root" "cell-prev" (func $prev (result i32)))
+  (import "$root" "assert-failed" (func $fail (param i32 i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "total is not 107")
+  (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32) (i32.const 64))
+  ;; adds 100 to the earlier cell's counter (mutating it), asserts the total is 107, returns the total
+  (func (export "run") (result i32)
+    (local $h i32) (local $t i32)
+    (local.set $h (call $prev))
+    (local.set $t (call $add (local.get $h) (i32.const 100)))
+    (if (i32.ne (local.get $t) (i32.const 107)) (then (call $fail (i32.const 0) (i32.const 16))))
+    (local.get $t))
+)

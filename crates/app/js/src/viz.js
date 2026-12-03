@@ -2,7 +2,7 @@
 import uPlot from 'uplot';
 import uplotCss from 'uplot/dist/uPlot.min.css?inline';
 import { marked } from 'marked';
-import { camel, isNumericPrim, parseType } from './values.js';
+import { camel, isNumericPrim, lookupResource, parseType } from './values.js';
 
 let cssDone = false;
 function ensureCss() {
@@ -23,6 +23,7 @@ const el = (tag, cls, text) => {
 /** Compact one-line text of a JSON value. */
 export function compact(v) {
   if (v === null || v === undefined) return 'none';
+  if (typeof v === 'object' && '$resource' in v) return `<${v.$resource} #${v.id}>`;
   if (typeof v === 'string') return JSON.stringify(v);
   if (Array.isArray(v)) return '[' + v.map(compact).join(', ') + ']';
   if (typeof v === 'object') {
@@ -132,7 +133,16 @@ export function renderValue(key, json, types) {
   return root;
 }
 
+/** Badge `resource counter #3`; "resource: run again" if the object is gone (reload, rebuild). */
+function resourceBadge(j) {
+  const w = el('span', 'viz-resource');
+  w.append(badge(`resource ${j.$resource} #${j.id}`, 'resource'));
+  if (!lookupResource(j.$resource, j.id)) w.append(' ', el('span', 'viz-stale', 'resource: run again'));
+  return w;
+}
+
 function render(a, j, types, top) {
+  if (j && typeof j === 'object' && '$resource' in j) return resourceBadge(j);
   switch (a.k) {
     case 'prim': {
       const s = el('span', 'viz-prim viz-' + (a.n === 'string' ? 'string' : a.n === 'bool' ? 'bool' : 'num'));

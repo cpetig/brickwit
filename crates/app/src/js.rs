@@ -11,6 +11,9 @@ extern "C" {
     pub fn set_analysis(analysis_json: &str);
     #[wasm_bindgen(js_name = defaultJson)]
     pub fn default_json(type_key: &str) -> String;
+    /// True if values of the type hold a resource handle (cannot be entered in the run panel).
+    #[wasm_bindgen(js_name = hasResource)]
+    pub fn has_resource(type_key: &str) -> bool;
     #[wasm_bindgen(js_name = setCurrentExport)]
     pub fn set_current_export(json: &str);
     #[wasm_bindgen(js_name = loadWorkspace)]

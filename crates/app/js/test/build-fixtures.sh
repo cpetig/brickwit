@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 wasm-tools component embed conv.wit --world conv conv.wat -o conv.core.wasm
 wasm-tools component new conv.core.wasm -o conv.wasm
 rm conv.core.wasm
-# test/mathimpl.wasm: a real implementation of dep:math/ops (square = x*x) to bind in the smoke test.
+# test/mathimpl.wasm: a real implementation of dep:math/ops (square = x*x, resource accumulator) to bind in the smoke test.
 wasm-tools component embed mathimpl.wit --world impl mathimpl.wat -o mathimpl.core.wasm
 wasm-tools component new mathimpl.core.wasm -o mathimpl.wasm
 rm mathimpl.core.wasm
@@ -14,3 +14,10 @@ rm mathimpl.core.wasm
 wasm-tools component embed cellfx --world cell cell.wat -o cell.core.wasm
 wasm-tools component new cell.core.wasm -o cell.wasm
 rm cell.core.wasm
+# M5 resource fixtures (res.wit): res-exporter implements the exported resource `counter`, res-user uses it as an
+# imported resource, res-cellmake / res-cellread are notebook-style cells over it (resources.test.mjs).
+for w in exporter user cellmake cellread; do
+  wasm-tools component embed res.wit --world $w res-$w.wat -o res.core.wasm
+  wasm-tools component new res.core.wasm -o res-$w.wasm
+  rm res.core.wasm
+done

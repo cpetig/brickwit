@@ -3,7 +3,18 @@ use brickwit_core::{Cell, Notebook, Project, Source};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-const MATH_WIT: &str = "package dep:math;\n\ninterface ops {\n  square: func(x: s32) -> s32;\n  log: func(v: s32);\n}\n";
+const MATH_WIT: &str = "package dep:math;
+
+interface ops {
+  square: func(x: s32) -> s32;
+  log: func(v: s32);
+  resource accumulator {
+    constructor(start: s32);
+    add: func(n: s32);
+    total: func() -> s32;
+  }
+}
+";
 const DEMO_WIT: &str = "package cm:demo;
 
 interface stats {
@@ -17,6 +28,17 @@ interface shapes {
   area: func(s: shape) -> s32;
 }
 
+interface counters {
+  record counter-state { total: s32, count: u32 }
+  resource counter {
+    constructor(start: s32);
+    add: func(n: s32);
+    total: func() -> s32;
+    count: func() -> u32;
+    zero: static func() -> counter;
+  }
+}
+
 world demo {
   import dep:math/ops;
   export calc: func(a: s32, b: s32) -> s32;
@@ -25,6 +47,7 @@ world demo {
   export fib3: func(a: s32, b: s32) -> list<s32>;
   export stats;
   export shapes;
+  export counters;
 }
 ";
 
@@ -46,12 +69,16 @@ fn param(name: &str) -> Value {
 }
 
 fn call(func: &str, args: Vec<Value>) -> Value {
+    call_in("dep:math/ops", func, args)
+}
+
+fn call_in(iface: &str, func: &str, args: Vec<Value>) -> Value {
     let inputs: serde_json::Map<String, Value> = args
         .into_iter()
         .enumerate()
         .map(|(i, a)| (format!("ARG{i}"), json!({"block": a})))
         .collect();
-    json!({"type": "cm_call", "extraState": {"iface": "dep:math/ops", "func": func}, "inputs": inputs})
+    json!({"type": "cm_call", "extraState": {"iface": iface, "func": func}, "inputs": inputs})
 }
 
 fn workspace(f: Value) -> Value {
@@ -97,6 +124,9 @@ fn chain(mut stmts: Vec<Value>) -> Value {
     tail
 }
 
+const ACCUMULATOR: &str = "dep:math/ops#accumulator";
+const COUNTER: &str = "cm:demo/counters#counter";
+const COUNTER_STATE: &str = "cm:demo/counters#counter-state";
 const SHAPE: &str = "cm:demo/shapes#shape";
 const POINT: &str = "cm:demo/shapes#point";
 
@@ -164,14 +194,65 @@ fn rich_workspaces(workspaces: &mut BTreeMap<String, Value>) {
     );
 }
 
+/// The M5 part of the demo: the exported resource `counter` whose state is a record (total, count).
+fn counter_workspaces(workspaces: &mut BTreeMap<String, Value>) {
+    let state_of = |h: Value| json!({"type": "cm_resource_state", "extraState": {"type": COUNTER}, "inputs": {"HANDLE": {"block": h}}});
+    let field = |f: &str, h: Value| json!({"type": "cm_field", "extraState": {"type": COUNTER_STATE, "field": f}, "inputs": {"VALUE": {"block": state_of(h)}}});
+    let record = |total: Value, count: Value| {
+        json!({"type": "cm_record", "extraState": {"type": COUNTER_STATE},
+        "inputs": {"FIELD0": {"block": total}, "FIELD1": {"block": count}}})
+    };
+    let new_counter = |state: Value| json!({"type": "cm_resource_new", "extraState": {"type": COUNTER}, "inputs": {"STATE": {"block": state}}});
+    let mut put = |key: &str, body: Value| {
+        workspaces.insert(key.to_string(), workspace(function_block(key, Some(body))));
+    };
+    // constructor(start) = new counter { total: start, count: 0 }
+    put(
+        "cm:demo/counters#[constructor]counter",
+        ret(new_counter(record(param("start"), num(0)))),
+    );
+    // add(n): self.state = { total: total + n, count: count + 1 }
+    put(
+        "cm:demo/counters#[method]counter.add",
+        json!({"type": "cm_resource_set_state", "extraState": {"type": COUNTER}, "inputs": {
+            "HANDLE": {"block": param("self")},
+            "VALUE": {"block": record(
+                arith("ADD", field("total", param("self")), param("n")),
+                arith("ADD", field("count", param("self")), num(1)))}}}),
+    );
+    put(
+        "cm:demo/counters#[method]counter.total",
+        ret(field("total", param("self"))),
+    );
+    put(
+        "cm:demo/counters#[method]counter.count",
+        ret(field("count", param("self"))),
+    );
+    // zero() = new counter { total: 0, count: 0 }
+    put(
+        "cm:demo/counters#[static]counter.zero",
+        ret(new_counter(record(num(0), num(0)))),
+    );
+}
+
 /// The initial demo project: `calc(a, b) = square(a) + b` (also logging `square(a)`).
 pub fn demo() -> Project {
-    // log(square(a)); return square(a) + b
-    let ret = json!({"type": "cm_return", "inputs": {"VALUE": {"block": {
-        "type": "math_arithmetic", "fields": {"OP": "ADD"},
-        "inputs": {"A": {"block": call("square", vec![param("a")])}, "B": {"block": param("b")}}}}}});
-    let mut log = call("log", vec![call("square", vec![param("a")])]);
-    log["next"] = json!({"block": ret});
+    // calc(a, b): acc = new accumulator(b); acc.add(square(a)); t = acc.total(); log(t); drop acc; return t
+    let set = |id: &str, v: Value| json!({"type": "variables_set", "fields": {"VAR": {"id": id}}, "inputs": {"VALUE": {"block": v}}});
+    let calc = chain(vec![
+        set("v_acc", call("[constructor]accumulator", vec![param("b")])),
+        call(
+            "[method]accumulator.add",
+            vec![var_get("v_acc"), call("square", vec![param("a")])],
+        ),
+        set(
+            "v_t",
+            call("[method]accumulator.total", vec![var_get("v_acc")]),
+        ),
+        call("log", vec![var_get("v_t")]),
+        json!({"type": "cm_resource_drop", "extraState": {"type": ACCUMULATOR}, "inputs": {"VALUE": {"block": var_get("v_acc")}}}),
+        ret(var_get("v_t")),
+    ]);
     let mean = json!({"type": "cm_return", "inputs": {"VALUE": {"block": {
         "type": "math_arithmetic", "fields": {"OP": "DIVIDE"},
         "inputs": {
@@ -181,13 +262,17 @@ pub fn demo() -> Project {
     let mut workspaces = BTreeMap::new();
     workspaces.insert(
         "calc".to_string(),
-        workspace(function_block("calc", Some(log))),
+        workspace_vars(
+            function_block("calc", Some(calc)),
+            &[("v_acc", "acc", ACCUMULATOR), ("v_t", "t", "s32")],
+        ),
     );
     workspaces.insert(
         "cm:demo/stats#mean".to_string(),
         workspace(function_block("cm:demo/stats#mean", Some(mean))),
     );
     rich_workspaces(&mut workspaces);
+    counter_workspaces(&mut workspaces);
     Project {
         version: 1,
         sources: vec![
@@ -198,6 +283,7 @@ pub fn demo() -> Project {
         workspaces,
         bindings: demo_bindings(),
         notebook: demo_notebook(),
+        resource_state: BTreeMap::from([(COUNTER.to_string(), COUNTER_STATE.to_string())]),
     }
 }
 
@@ -304,6 +390,22 @@ pub fn demo_notebook() -> Notebook {
         ),
     ]);
     let greeting = cell_call(None, "greet", vec![text("notebook")]);
+    // Resources: a counter made by one cell is used by the following ones (state lives in the designed instance).
+    let counters = Some("cm:demo/counters");
+    let new_counter = cell_call(counters, "[constructor]counter", vec![num(10)]);
+    let add = |n: i64| {
+        cell_call(
+            counters,
+            "[method]counter.add",
+            vec![cell_ref("counter"), num(n)],
+        )
+    };
+    let total = cell_call(counters, "[method]counter.total", vec![cell_ref("counter")]);
+    let count = cell_call(counters, "[method]counter.count", vec![cell_ref("counter")]);
+    let counter_checks = chain(vec![
+        assert_that("total is 10 + 5 + 7", compare("EQ", total.clone(), num(22))),
+        assert_that("two additions", compare("EQ", count, num(2))),
+    ]);
     Notebook {
         cells: vec![
             md_cell(
@@ -322,6 +424,23 @@ pub fn demo_notebook() -> Notebook {
             md_cell("c6", "## Records, variants and assertions"),
             code_cell("c7", "shape", cell_workspace(None, Some(shape))),
             code_cell("c8", "checks", cell_workspace(Some(checks), Some(greeting))),
+            md_cell(
+                "c9",
+                "## Resources\n\nThe `counter` resource is implemented by this component (its state is a record). The first cell \
+                 creates one; later cells pass it around. The counter lives in the component instance, so running the *add* \
+                 cell twice adds twice: use **Run all** to start over.",
+            ),
+            code_cell("c10", "counter", cell_workspace(None, Some(new_counter))),
+            code_cell(
+                "c11",
+                "counter-total",
+                cell_workspace(Some(chain(vec![add(5), add(7)])), Some(total)),
+            ),
+            code_cell(
+                "c12",
+                "counter-check",
+                cell_workspace(Some(counter_checks), None),
+            ),
         ],
     }
 }
