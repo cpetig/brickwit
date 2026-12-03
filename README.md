@@ -19,16 +19,17 @@ browser. It can run the component in the page via
 
 ## How it works
 
-```
-.wit / .wasm ──► wit-parser / wit-component::decode ──► Resolve
-                                                          │
-                     Rust: toolbox + block definitions ◄──┘
-                                   │
-                     Blockly (JS) workspaces, one per export
-                                   │  JSON
-            Rust: typed IR ─► type check ─► wasm-encoder ─► wit-component
-                                   │
-                 .wasm component ──┴──► download | jco transpile ─► run
+```mermaid
+flowchart TD
+  src[".wit / .wasm"] --> parse["wit-parser / wit-component::decode"]
+  parse --> resolve[(Resolve)]
+  resolve --> toolbox["Rust: toolbox + block definitions"]
+  toolbox --> blockly["Blockly workspaces (JS), one per export"]
+  blockly -- "JSON" --> ir["Rust: typed IR → type check"]
+  ir --> enc["wasm-encoder → wit-component"]
+  enc --> out[".wasm component"]
+  out --> dl["Download"]
+  out --> jco["jco transpile → run in page"]
 ```
 
 All of the tool's own logic is Rust compiled to WebAssembly. JavaScript is

@@ -20,25 +20,23 @@ used only for Blockly itself and for visualization or runtime glue.
 
 ## Architecture
 
-```
-            ┌─────────────── browser ───────────────────────────────┐
- .wasm dep ─┤ wasmparser + wit-component::decode ─┐                │
- .wit text ─┤ wit-parser ─────────────────────────┴─► Resolve       │
-            │                                         │             │
-            │              block generator (Rust) ◄───┘             │
-            │                 │ Blockly JSON block defs + toolbox   │
-            │                 ▼                                     │
-            │          Blockly (JS) workspaces  ── serialization ─┐ │
-            │                                                     ▼ │
-            │   Rust core:  blocks JSON → typed IR → type check      │
-            │               → lowering (canonical ABI, memory,       │
-            │                 cabi_realloc, string/list encoding)    │
-            │               → wasm-encoder core module               │
-            │               → wit-component (embed + encode)         │
-            │               → wac-graph compose with uploaded deps   │
-            │                 ▼                                     │
-            │   download .wasm   |   jco transpile (wasm) → JS → run │
-            └───────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+  subgraph browser[Browser]
+    wasm[".wasm dependency"] --> decode["wit-component::decode"]
+    wit[".wit text"] --> parse["wit-parser"]
+    decode --> resolve[(Resolve)]
+    parse --> resolve
+    resolve --> gen["Block generator (Rust):<br/>block definitions + toolbox"]
+    gen --> blockly["Blockly workspaces (JS)"]
+    blockly -- "workspace JSON" --> ir["Typed IR + type check"]
+    ir --> lower["Lowering: canonical ABI, memory,<br/>cabi_realloc, strings/lists"]
+    lower --> enc["wasm-encoder core module"]
+    enc --> comp["wit-component (embed + encode)"]
+    comp --> wac["wac-graph: compose with uploaded deps"]
+    wac --> dl["Download .wasm"]
+    wac --> jco["jco transpile (wasm) → JS → run"]
+  end
 ```
 
 ### Crates (Cargo workspace)
