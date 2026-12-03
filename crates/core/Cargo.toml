@@ -1,0 +1,25 @@
+[package]
+name = "cmb-core"
+description = "Compiles Blockly workspaces into WebAssembly components"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# Exposes `compile_js` to JavaScript (used by the browser app).
+wasm-bindgen = ["dep:wasm-bindgen"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+wasm-encoder = "0.263"
+wit-component = "0.263"
+wit-parser = "0.263"
+wasm-bindgen = { version = "0.2", optional = true }
+
+[dev-dependencies]
+wasmtime = { version = "51", default-features = false, features = ["runtime", "cranelift", "component-model", "std"] }

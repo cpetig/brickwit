@@ -1,0 +1,18 @@
+{
+  "name": "cmb-js",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "scripts": {
+    "build": "vite build",
+    "test": "node test/run.test.mjs"
+  },
+  "dependencies": {
+    "@bytecodealliance/jco": "^1.43.0",
+    "@bytecodealliance/preview2-shim": "^0.32.0",
+    "blockly": "^13.5.0"
+  },
+  "devDependencies": {
+    "vite": "^8.4.1"
+  }
+}

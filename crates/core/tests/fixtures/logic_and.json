@@ -1,0 +1,116 @@
+{
+  "blocks": {
+    "languageVersion": 0,
+    "blocks": [
+      {
+        "type": "cm_function",
+        "id": "fn",
+        "x": 20,
+        "y": 20,
+        "fields": {
+          "NAME": "safe-and"
+        },
+        "inputs": {
+          "BODY": {
+            "block": {
+              "type": "cm_return",
+              "id": "ret",
+              "inputs": {
+                "VALUE": {
+                  "block": {
+                    "type": "logic_operation",
+                    "id": "and",
+                    "fields": {
+                      "OP": "AND"
+                    },
+                    "inputs": {
+                      "A": {
+                        "block": {
+                          "type": "logic_compare",
+                          "id": "nz",
+                          "fields": {
+                            "OP": "NEQ"
+                          },
+                          "inputs": {
+                            "A": {
+                              "block": {
+                                "type": "cm_param",
+                                "id": "b",
+                                "fields": {
+                                  "NAME": "b"
+                                }
+                              }
+                            },
+                            "B": {
+                              "block": {
+                                "type": "math_number",
+                                "id": "z",
+                                "fields": {
+                                  "NUM": 0
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "B": {
+                        "block": {
+                          "type": "logic_compare",
+                          "id": "gt",
+                          "fields": {
+                            "OP": "GT"
+                          },
+                          "inputs": {
+                            "A": {
+                              "block": {
+                                "type": "math_arithmetic",
+                                "id": "div",
+                                "fields": {
+                                  "OP": "DIVIDE"
+                                },
+                                "inputs": {
+                                  "A": {
+                                    "block": {
+                                      "type": "cm_param",
+                                      "id": "a",
+                                      "fields": {
+                                        "NAME": "a"
+                                      }
+                                    }
+                                  },
+                                  "B": {
+                                    "block": {
+                                      "type": "cm_param",
+                                      "id": "b2",
+                                      "fields": {
+                                        "NAME": "b"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "B": {
+                              "block": {
+                                "type": "math_number",
+                                "id": "one",
+                                "fields": {
+                                  "NUM": 1
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "variables": []
+}

@@ -1,0 +1,152 @@
+{
+  "blocks": {
+    "languageVersion": 0,
+    "blocks": [
+      {
+        "type": "cm_function",
+        "id": "fn",
+        "x": 20,
+        "y": 20,
+        "fields": {
+          "NAME": "count"
+        },
+        "inputs": {
+          "BODY": {
+            "block": {
+              "type": "variables_set",
+              "id": "s1",
+              "fields": {
+                "VAR": {
+                  "id": "i"
+                }
+              },
+              "inputs": {
+                "VALUE": {
+                  "block": {
+                    "type": "math_number",
+                    "id": "n0",
+                    "fields": {
+                      "NUM": 0
+                    }
+                  }
+                }
+              },
+              "next": {
+                "block": {
+                  "type": "controls_whileUntil",
+                  "id": "loop",
+                  "fields": {
+                    "MODE": "UNTIL"
+                  },
+                  "inputs": {
+                    "BOOL": {
+                      "block": {
+                        "type": "logic_compare",
+                        "id": "c",
+                        "fields": {
+                          "OP": "GTE"
+                        },
+                        "inputs": {
+                          "A": {
+                            "block": {
+                              "type": "variables_get",
+                              "id": "vi",
+                              "fields": {
+                                "VAR": {
+                                  "id": "i"
+                                }
+                              }
+                            }
+                          },
+                          "B": {
+                            "block": {
+                              "type": "cm_param",
+                              "id": "pn",
+                              "fields": {
+                                "NAME": "n"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "DO": {
+                      "block": {
+                        "type": "variables_set",
+                        "id": "s2",
+                        "fields": {
+                          "VAR": {
+                            "id": "i"
+                          }
+                        },
+                        "inputs": {
+                          "VALUE": {
+                            "block": {
+                              "type": "math_arithmetic",
+                              "id": "add",
+                              "fields": {
+                                "OP": "ADD"
+                              },
+                              "inputs": {
+                                "A": {
+                                  "block": {
+                                    "type": "variables_get",
+                                    "id": "vi2",
+                                    "fields": {
+                                      "VAR": {
+                                        "id": "i"
+                                      }
+                                    }
+                                  }
+                                },
+                                "B": {
+                                  "block": {
+                                    "type": "math_number",
+                                    "id": "n1",
+                                    "fields": {
+                                      "NUM": 3
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "next": {
+                    "block": {
+                      "type": "cm_return",
+                      "id": "ret",
+                      "inputs": {
+                        "VALUE": {
+                          "block": {
+                            "type": "variables_get",
+                            "id": "vi3",
+                            "fields": {
+                              "VAR": {
+                                "id": "i"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "variables": [
+    {
+      "name": "i",
+      "id": "i",
+      "type": "s32"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+# Bundle Blockly + jco (crates/app/js) into public/ before trunk copies it.
+[[hooks]]
+stage = "pre_build"
+command = "npm"
+command_arguments = ["--prefix", "js", "run", "build"]

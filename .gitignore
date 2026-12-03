@@ -1,0 +1,4 @@
+/target
+/crates/app/dist
+node_modules/
+/crates/app/public

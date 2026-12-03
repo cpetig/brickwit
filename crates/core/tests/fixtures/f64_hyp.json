@@ -1,0 +1,116 @@
+{
+  "blocks": {
+    "languageVersion": 0,
+    "blocks": [
+      {
+        "type": "cm_function",
+        "id": "fn",
+        "x": 20,
+        "y": 20,
+        "fields": {
+          "NAME": "mean-square"
+        },
+        "inputs": {
+          "BODY": {
+            "block": {
+              "type": "cm_return",
+              "id": "ret",
+              "inputs": {
+                "VALUE": {
+                  "block": {
+                    "type": "math_arithmetic",
+                    "id": "div",
+                    "fields": {
+                      "OP": "DIVIDE"
+                    },
+                    "inputs": {
+                      "A": {
+                        "block": {
+                          "type": "math_arithmetic",
+                          "id": "add",
+                          "fields": {
+                            "OP": "ADD"
+                          },
+                          "inputs": {
+                            "A": {
+                              "block": {
+                                "type": "math_arithmetic",
+                                "id": "m1",
+                                "fields": {
+                                  "OP": "MULTIPLY"
+                                },
+                                "inputs": {
+                                  "A": {
+                                    "block": {
+                                      "type": "cm_param",
+                                      "id": "x1",
+                                      "fields": {
+                                        "NAME": "x"
+                                      }
+                                    }
+                                  },
+                                  "B": {
+                                    "block": {
+                                      "type": "cm_param",
+                                      "id": "x2",
+                                      "fields": {
+                                        "NAME": "x"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            },
+                            "B": {
+                              "block": {
+                                "type": "math_arithmetic",
+                                "id": "m2",
+                                "fields": {
+                                  "OP": "MULTIPLY"
+                                },
+                                "inputs": {
+                                  "A": {
+                                    "block": {
+                                      "type": "cm_param",
+                                      "id": "y1",
+                                      "fields": {
+                                        "NAME": "y"
+                                      }
+                                    }
+                                  },
+                                  "B": {
+                                    "block": {
+                                      "type": "cm_param",
+                                      "id": "y2",
+                                      "fields": {
+                                        "NAME": "y"
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      },
+                      "B": {
+                        "block": {
+                          "type": "math_number",
+                          "id": "two",
+                          "fields": {
+                            "NUM": 2
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "variables": []
+}

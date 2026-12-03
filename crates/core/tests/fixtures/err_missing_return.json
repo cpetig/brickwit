@@ -1,0 +1,73 @@
+{
+  "blocks": {
+    "languageVersion": 0,
+    "blocks": [
+      {
+        "type": "cm_function",
+        "id": "fn",
+        "x": 20,
+        "y": 20,
+        "fields": {
+          "NAME": "calc"
+        },
+        "inputs": {
+          "BODY": {
+            "block": {
+              "type": "controls_if",
+              "id": "if",
+              "inputs": {
+                "IF0": {
+                  "block": {
+                    "type": "logic_compare",
+                    "id": "cmp",
+                    "fields": {
+                      "OP": "GT"
+                    },
+                    "inputs": {
+                      "A": {
+                        "block": {
+                          "type": "cm_param",
+                          "id": "a",
+                          "fields": {
+                            "NAME": "a"
+                          }
+                        }
+                      },
+                      "B": {
+                        "block": {
+                          "type": "cm_param",
+                          "id": "b",
+                          "fields": {
+                            "NAME": "b"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "DO0": {
+                  "block": {
+                    "type": "cm_return",
+                    "id": "r1",
+                    "inputs": {
+                      "VALUE": {
+                        "block": {
+                          "type": "cm_param",
+                          "id": "a2",
+                          "fields": {
+                            "NAME": "a"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "variables": []
+}

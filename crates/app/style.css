@@ -1,0 +1,14 @@
+html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+.app { display: flex; flex-direction: column; height: 100vh; }
+header { background: #3b2f63; color: #fff; padding: 8px 16px; }
+header h1 { margin: 0; font-size: 18px; }
+main { flex: 1; display: flex; min-height: 0; }
+#blockly { flex: 1; min-width: 0; }
+aside { width: 340px; padding: 12px; overflow: auto; border-left: 1px solid #ccc; background: #fafafa; }
+aside h2 { font-size: 14px; margin: 12px 0 4px; }
+pre.wit { background: #fff; border: 1px solid #ddd; padding: 8px; margin: 0; font-size: 13px; }
+label { display: inline-block; margin-right: 8px; }
+input { width: 80px; }
+button { margin: 6px 6px 0 0; padding: 6px 12px; }
+.result { font-size: 18px; margin-top: 10px; }
+.error { color: #b00020; margin-top: 10px; white-space: pre-wrap; }
